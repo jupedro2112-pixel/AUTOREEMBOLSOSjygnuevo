@@ -8907,7 +8907,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       // se considera consumido. Limpiamos el flag de forma atómica (solo si estaba
       // en true) para que el cartel deje de aparecerle al cliente y no se pueda
       // volver a reclamar (antes el flag nunca se limpiaba = bono 100% infinito).
-      if (bonusActuallyApplied && !_loteClaim && !_rouletteClaim && !_generalClaim) { // #103/#113/#127: el bono de lote / ruleta / general no consume el premio de fueguito
+      if (bonusActuallyApplied && !_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim) { // #103/#113/#117/#127: el bono de lote / ruleta / historia / general no consume el premio de fueguito (#127b: faltaba la historia)
         try {
           const fireClear = await FireStreak.updateOne(
             { userId: user.id, pendingNextLoadBonus: true },
@@ -9247,7 +9247,12 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
         bonusApplied: bonusActuallyApplied,
         bonusError: bonusRequested && !bonusActuallyApplied ? bonusJgResult?.error
           : ((_gbReplacedAgent > 0 && _generalStatus === 'failed') ? 'iba el BONO GENERAL (mayor) en lugar de tu bonus y NO se pudo acreditar' : null),
-        generalBonus: _generalClaim ? { pct: _generalClaim.pct, amount: _generalClaim.amount } : null
+        generalBonus: _generalClaim ? { pct: _generalClaim.pct, amount: _generalClaim.amount } : null,
+        // #127b: para el toast del panel. 'pending' = sigue confirmándose en segundo plano; 'ambiguous' = pudo haber entrado
+        // (alerta 🛑); 'failed' = no entró; 'unknown' = el hook cortó sin resultado (tratarlo como no confirmado); null = no se intentó o ya está en generalBonus. replacedAgentBonus = bonus tipeado
+        // que el general (mayor) reemplazó y NO se cargó.
+        generalBonusStatus: _generalClaim ? 'applied' : (_generalBusy ? 'pending' : (_gbWin ? (_generalStatus || 'unknown') : null)),
+        replacedAgentBonus: _gbReplacedAgent > 0 ? _gbReplacedAgent : 0
       });
     } else {
       logger.error(`[deposit] FAIL admin=${req.user?.username} user=${user.username} amount=$${amount} bonus=$${bonus || 0} error=${result.error || 'sin error'}`);
@@ -16912,9 +16917,16 @@ app.post('/api/admin/general-deposit-bonus', authMiddleware, adminMiddleware, as
   try {
     if (req.user.role !== 'admin') return res.status(403).json({ error: 'Solo admin general' });
     const b = req.body || {};
-    let pct = Math.round(Number(b.pct));
+    // #127b APAGAR nunca falla: con enabled !== true se guarda enabled:false sobre la config ACTUAL (lo que vino en el formulario
+    // no se mira ni se valida). Así un % o tope fuera de rango en la card no impide cortar un bono que regala plata real.
+    if (b.enabled !== true) {
+      const cur = await getGeneralDepositBonusConfig();
+      await setConfig('generalDepositBonus', { enabled: false, pct: cur.pct, capArs: cur.capArs, excessPct: cur.excessPct, untilDate: cur.untilDate || null, maxBalanceArs: cur.maxBalanceArs || 0 });
+      logger.info(`[bono-general] OFF (se conserva ${cur.pct}% hasta $${cur.capArs} + ${cur.excessPct}% del resto · hasta ${cur.untilDate || '-'}) (por ${req.user.username})`);
+      return res.json({ success: true, ..._generalBonusPublic(await getGeneralDepositBonusConfig()) });
+    }
+    const pct = Math.round(Number(b.pct));
     const capArs = Math.round(Number(b.capArs) || 0), excessPct = Math.round(Number(b.excessPct) || 0);
-    if (b.enabled !== true && !(pct >= 1)) pct = GENERAL_DEPOSIT_BONUS_DEFAULT.pct; // apagado y sin %: se guarda el de fábrica
     if (!Number.isFinite(pct) || pct < 1 || pct > 200) return res.status(400).json({ error: 'El % del bono tiene que estar entre 1 y 200.' });
     if (!Number.isFinite(capArs) || capArs < 0 || capArs > 100000000) return res.status(400).json({ error: 'El tope tiene que ser un monto entre 0 y $100.000.000 (0 = sin tope).' });
     if (!Number.isFinite(excessPct) || excessPct < 0 || excessPct > pct) return res.status(400).json({ error: 'El % sobre el excedente tiene que estar entre 0 y el % del bono.' });
@@ -20766,6 +20778,7 @@ async function _installBonusDeviceFree(user) {
 // más de HGCASH_APP_BONUS_SKIP_BALANCE_ARS el 20% NO se da (skippedForBalance).
 async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
   const out = { applied: false, amount: 0, kind: null, hasApp: false, noticeOk: false, skippedForBalance: false, preBalance: preBalance, cfg: HGCASH_APP_BONUS_DEFAULTS };
+  let creditTried = false; // #127b: ya se pidió el crédito del bono a JUGAYGANA
   try {
     out.hasApp = _rouletteHasAppInstalled(user);
     const cfg = await getHgcashAppBonusConfig();
@@ -20830,9 +20843,13 @@ async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
     // Pausa anti rate-limit de JUGAYGANA entre la carga principal y el bonus
     // (misma causa documentada del bug "carga sí, bonus no" del flujo manual).
     await new Promise(r => setTimeout(r, 700));
+    creditTried = true; // #127b: desde acá una excepción puede dejar el bono acreditado ⇒ el catch de abajo frena la cascada
     const credit = await jugaygana.creditUserBalanceVerified(user.username, bonusAmount, user.jugayganaUserId || null).catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
     if (credit && credit.ambiguous) {
       // #151: el bono puede haber entrado. NO se devuelve el cupón (evita cobrarlo dos veces).
+      // #127b: blockOthers ⇒ la cascada (ruleta → historia → lote) NO da otro bono en esta carga: una carga no puede
+      // llevar dos bonos posibles. El alerta 🛑 queda y nada se reintenta.
+      out.blockOthers = true; out.ambiguous = true;
       await _alertMoneyAmbiguous(`Bono automático ${pct}% (app)`, user.id, user.username, bonusAmount, credit.error);
       return out;
     }
@@ -20885,6 +20902,8 @@ async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
     return out;
   } catch (e) {
     logger.error(`[hgcash-bonus] excepción (la carga principal ya está acreditada): ${e.message}`);
+    // #127b: si la excepción vino después de pedir el crédito, el bono pudo haber entrado ⇒ no sumar otro bono en esta carga.
+    if (creditTried) out.blockOthers = true;
     return out;
   }
 }

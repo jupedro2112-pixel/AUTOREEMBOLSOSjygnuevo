@@ -901,7 +901,9 @@ Un camino nuevo que cambie la cuenta en uso a mano tiene que llamar a `_bankSwit
 `Config['generalDepositBonus'] = { enabled, pct, capArs, excessPct, untilDate, maxBalanceArs }` → `getGeneralDepositBonusConfig()`
 (`active` = prendido + % > 0 + antes del fin del día `untilDate` en hora argentina, `_generalBonusUntilMs`). Default APAGADO; para
 activarlo la fecha es obligatoria (máx. ~3 meses) y se apaga solo. Card "🎉 Bono general de carga" en COMANDOS (`loadGeneralDepositBonusCfg`
-/ `saveGeneralDepositBonusCfg` en `admin.js`); `GET /api/admin/general-deposit-bonus` (staff) y `POST` (solo `role === 'admin'`).
+/ `saveGeneralDepositBonusCfg` en `admin.js`; para los roles que no son admin general la card queda en solo lectura, #127b);
+`GET /api/admin/general-deposit-bonus` (staff) y `POST` (solo `role === 'admin'`; con `enabled !== true` guarda `enabled:false` sobre la config
+actual SIN validar nada, así apagar nunca falla — #127b).
 Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`% del resto, en pesos enteros (el ×100 lo hace `jugaygana.js`).
 
 - **Decisión ANTES de la carga — `_generalBonusPlan(user, monto, { origin, agentBonus })`:** va EL MAYOR. Compite contra el bonus que tipeó
@@ -921,9 +923,14 @@ Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`%
   promo vigente, consumir ruleta/historia, limpiar el premio del fueguito y la Transaction "Bonificación incluida". El panel recibe
   `bonusRequested/bonusApplied:false` solo si el general que reemplazó al bonus del cajero falló LIMPIO (si quedó ambiguo o en segundo plano
   no: "reintentá el bonus" podría pagar dos veces). Se aplica a toda carga manual, también "sin transferencia" (decisión del owner en la fuente).
+  La respuesta trae además `generalBonus` ({pct, amount} si entró), `generalBonusStatus` (`applied`/`pending`/`ambiguous`/`failed`/`unknown`/
+  null) y `replacedAgentBonus`: el toast del panel muestra el bono REAL, nunca el tipeado (#127b). El premio del fueguito NO lo consume ningún
+  bono automático (lote, ruleta, historia, general): solo un bonus tipeado por el cajero (#127b corrigió la historia).
 - **Carga automática (`hgcashAutoCarga`, hgcash y Finpro):** plan después del candado `HgcashCharge` y de la red de seguridad, antes de
   `depositToUser`; con `_hgGbWin` NO se llama a `_hgcashApplyAppBonus` (el cupón 100% queda para otra carga) y `appBonus.blockOthers`
-  frena ruleta/historia/lote (aplicado o no). Mensaje al cliente: línea `/sys_deposit_general_bonus`.
+  frena ruleta/historia/lote (aplicado o no). Mensaje al cliente: línea `/sys_deposit_general_bonus`. `blockOthers` también lo pone
+  `_hgcashApplyAppBonus` cuando el bono app quedó AMBIGUO o saltó una excepción después de pedir el crédito (#127b): una carga nunca lleva
+  dos bonos posibles; con fallo LIMPIO del bono app la cascada sigue.
 - **No aplica de la fuente:** rollover propio (`rolloverX`; JUGAYGANA no tiene), límites `fixed_min/fixed_max` de bono (#270) y el camino
   "carga devuelta como duplicada" (#270b): acá un duplicado lo frena `HgcashCharge` ANTES de cargar y el bono es una operación aparte.
 - **Tope 30% de lo automático:** el general queda EXENTO (como los lotes): lo configura a mano el admin general con fecha de fin.

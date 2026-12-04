@@ -8,6 +8,32 @@
 
 ## Sesión 2026-12-04
 
+### 127b. Correcciones de la auditoría del #127 (bono general de carga) + dos bugs viejos de bonos en la carga — admin-sw v51
+- **Contexto:** la auditoría independiente del #127 no encontró nada grave; se corrigen los detalles que marcó. Sin cambios de diseño:
+  NO se agrega un "sin bono general" en la carga manual ni se toca el tope 30% (las dos cosas esperan decisión del owner).
+- **Toast del panel tras una carga manual:** antes armaba `monto + bonus tipeado` aunque el general lo hubiera reemplazado. Ahora
+  `/api/admin/deposit` devuelve también `generalBonusStatus` (`applied` / `pending` / `ambiguous` / `failed` / `unknown` / null) y
+  `replacedAgentBonus`, y el toast muestra el bono REAL: con `data.generalBonus` → "incluye BONO GENERAL +X%: $Y (en lugar de tu bonus de
+  $Z)"; si sigue en segundo plano / ambiguo → aviso amarillo "todavía NO está confirmado, no cargues nada a mano" (no afirma que entró el
+  bonus tipeado); fallo limpio sin bonus tipeado → aviso amarillo. El caso "reemplazó al del cajero y falló limpio" sigue con el toast rojo.
+- **POST `/api/admin/general-deposit-bonus`:** APAGAR nunca falla. Con `enabled !== true` se guarda `enabled:false` sobre la config ACTUAL
+  (no se mira ni se valida lo que vino del formulario), así un % o tope fuera de rango no impide cortar un bono que regala plata.
+- **Card en COMANDOS para cajeros/retiros/comunidad:** el GET usa `adminMiddleware` (la ven), pero guardar es solo del admin general. Ahora
+  la card queda en SOLO LECTURA para esos roles (campos deshabilitados, sin botón "Guardar", nota 🔒) y `saveGeneralDepositBonusCfg` corta
+  antes de pegarle al backend.
+- **Bug viejo (carga manual):** el bono de HISTORIA consumía el premio pendiente del FUEGUITO (`pendingNextLoadBonus`) porque la condición no
+  excluía `_storyClaim`. Ahora queda excluido igual que la ruleta, el lote y el general.
+- **Bug viejo (hgcash):** un bono app AMBIGUO devolvía `applied:false` sin `blockOthers` y la cascada podía acreditar además ruleta /
+  historia / lote: una carga con DOS bonos posibles. Ahora `_hgcashApplyAppBonus` marca `blockOthers` (y `ambiguous`) en ese caso — y
+  también si salta una excepción DESPUÉS de pedir el crédito (p. ej. falla la Transaction con el bono ya acreditado). El alerta 🛑 sigue,
+  nada se reintenta y el cupón 100% no vuelve. Un fallo LIMPIO sigue dejando correr la cascada (no entró nada) y devuelve el cupón.
+- **Validación:** `node --check` (server.js, admin.js, admin-sw.js, test), `node scripts/check-tdz.js`, grep de funciones duplicadas vacío
+  y los 7 `scripts/test-*.js` en verde. `scripts/test-general-bonus.js` pasa de 68 a 80 casos (fueguito con historia, estado del general
+  en la respuesta, apagar antes de validar, toast y solo lectura del panel, y `_hgcashApplyAppBonus` corrido con dobles: ambiguo /
+  excepción / excepción post-crédito ⇒ `blockOthers`; fallo limpio ⇒ sigue la cascada; OK ⇒ applied). Se verificó que los casos nuevos
+  fallan con el código anterior.
+- **NO probado:** el panel en un navegador, el server levantado ni JUGAYGANA real (no hay node_modules).
+
 ### 127. 🎉 Bono general de carga: un % en TODAS las cargas hasta una fecha, sin cargarlo a mano — réplica #267/#268/#270/#270b de BUFFALOGIROX — admin-sw v50
 - **Pedido (owner, en BUFFALOGIROX):** "un 20% en todas las cargas hasta el 30 sin que se tenga que cargar manual; si tiene varios bonos, el
   mayor; tope de plata por carga y un % para el resto" (#267) + "si ya tiene cierto saldo, esa carga va sin bono" (#268), con las
@@ -36,8 +62,8 @@
 - **Tope 30% de lo automático:** el general queda EXENTO, igual que los lotes: lo configura a mano el admin general, con fecha de fin, y
   el pedido del owner era justamente elegir el %. Si se quiere el tope, es una línea en `getGeneralDepositBonusConfig` / el POST.
 - **De paso:** en la carga manual el bono de HISTORIA se registraba DOS veces en Transacciones (su `story_bonus` + "Bonificación incluida en
-  depósito"): la condición ahora excluye `_storyClaim` (y `_generalClaim`). Sin tocar: el bono de historia sigue limpiando el premio
-  pendiente del fueguito (la ruleta y el lote no); en hgcash, un bono app AMBIGUO no frena la ruleta/historia/lote (anterior a este cambio).
+  depósito"): la condición ahora excluye `_storyClaim` (y `_generalClaim`). Quedaban sin tocar el fueguito consumido por la historia y el
+  bono app AMBIGUO de hgcash que no frenaba la cascada: los dos se corrigieron en el #127b.
 - **Validación:** `node --check` (server.js, admin.js, admin-sw.js), `node scripts/check-tdz.js`, grep de funciones duplicadas vacío y los
   7 `scripts/test-*.js` en verde; nuevo `scripts/test-general-bonus.js` (68 casos: fechas, cálculo, config, "va el mayor" contra cajero /
   ruleta / historia / lote / bono app, tope de saldo con JUGAYGANA colgada, crédito OK / ambiguo / excepción / fallo limpio, y el enganche

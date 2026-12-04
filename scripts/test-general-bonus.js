@@ -189,7 +189,7 @@ const A = ctx.api;
   t('manual: el plan se decide ANTES de la carga', dep.indexOf('_generalBonusPlan(') > 0 && dep.indexOf('_generalBonusPlan(') < dep.indexOf('jugaygana.depositToUser('));
   t('manual: el general reemplaza al bonus menor del cajero (no se cargan los dos)', /if \(_gbWin && bonusRequested\) \{[\s\S]{0,300}bonus = 0; bonusRequested = false;/.test(dep) && dep.indexOf('if (_gbWin && bonusRequested)') < dep.indexOf('jugaygana.creditUserBalance('));
   t('manual: ruleta / historia / lote NO corren si ganó el general', /if \(!bonusRequested && !_gbWin\) \{\s*try \{\s*const _rCtx/.test(dep) && dep.includes('if (!bonusRequested && !_gbWin && !_rouletteBusy) {') && dep.includes('if (!bonusRequested && !_gbWin && !_rouletteBusy && !_storyBusy) {'));
-  t('manual: el general no gasta la promo, la ruleta, la historia ni el fueguito', dep.includes('!_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim) {\n        try {\n          await PromoBonus.findOneAndUpdate(') && dep.includes('bonusActuallyApplied && !_loteClaim && !_rouletteClaim && !_generalClaim) {'));
+  t('manual: el general no gasta la promo, la ruleta, la historia ni el fueguito', dep.includes('!_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim) {\n        try {\n          await PromoBonus.findOneAndUpdate(') && dep.includes('bonusActuallyApplied && !_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim) {'));
   t('manual: no se duplica la Transaction del bono (general ni historia)', dep.includes('bonusJgResult?.success && !_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim'));
   t('manual: el toast "reintentá el bonus" solo con fallo LIMPIO del general', dep.includes("_gbReplacedAgent > 0 && _generalStatus === 'failed'"));
   t('manual: el aviso "sin general por saldo" sale aunque vaya otro bono', /if \(_gbPlan && _gbPlan\.skippedNote\) _emitAdminOnlyChatNote/.test(dep));
@@ -206,6 +206,73 @@ const A = ctx.api;
   t('el POST exige fecha y limita a 3 meses y el tope', /obligatorio para activarlo/.test(src) && /92 \* 24 \* 3600 \* 1000/.test(src) && /capArs > 100000000\) return res\.status\(400\)/.test(src));
   t('las rutas van DESPUÉS de authMiddleware (TDZ)', src.indexOf("app.get('/api/admin/general-deposit-bonus'") > src.indexOf('const authMiddleware = '));
   t('los textos al cliente son comandos /sys_* sembrados', (src.match(/name: '\/sys_deposit_general_bonus'/g) || []).length === 1 && (src.match(/name: '\/sys_general_bonus_late'/g) || []).length === 1);
+  // ── #127b correcciones de la auditoría ──
+  t('#127b manual: el bono de HISTORIA no consume el premio del fueguito', /bonusActuallyApplied && !_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim\) \{[^\n]*\n\s*try \{\n\s*const fireClear = await FireStreak\.updateOne/.test(dep));
+  t('#127b manual: la respuesta informa el estado del general y el bonus reemplazado', dep.includes("generalBonusStatus: _generalClaim ? 'applied' : (_generalBusy ? 'pending'") && dep.includes('replacedAgentBonus: _gbReplacedAgent > 0 ? _gbReplacedAgent : 0'));
+  const pI = src.indexOf("app.post('/api/admin/general-deposit-bonus'");
+  const post = src.slice(pI, src.indexOf('\napp.', pI + 10));
+  t('#127b POST: APAGAR se guarda ANTES de validar % / tope (nunca falla por un valor fuera de rango)',
+    post.indexOf('if (b.enabled !== true) {') > 0 && post.indexOf('if (b.enabled !== true) {') < post.indexOf("El % del bono tiene que estar") &&
+    /if \(b\.enabled !== true\) \{[\s\S]{0,200}getGeneralDepositBonusConfig\(\);\s*await setConfig\('generalDepositBonus', \{ enabled: false, pct: cur\.pct, capArs: cur\.capArs, excessPct: cur\.excessPct/.test(post) &&
+    post.indexOf("if (req.user.role !== 'admin')") < post.indexOf('if (b.enabled !== true) {'));
+  const adm = fs.readFileSync(path.join(__dirname, '..', 'public', 'adminprivado2026', 'admin.js'), 'utf8');
+  const dpI = adm.indexOf("fetch(`${API_URL}/api/admin/deposit`");
+  const dpBlk = adm.slice(dpI, adm.indexOf("hideModal('depositModal')", dpI));
+  t('#127b panel: el toast de la carga usa el bono REAL (data.generalBonus) y no afirma el tipeado si el general sigue pendiente',
+    dpBlk.includes('data.generalBonus && Number(data.generalBonus.amount) > 0') && dpBlk.includes('formatMoney(amount + _gAmt)') &&
+    /_gbSt === 'pending' \|\| _gbSt === 'ambiguous' \|\| _gbSt === 'unknown'/.test(dpBlk) &&
+    dpBlk.indexOf('data.generalBonus &&') < dpBlk.indexOf('formatMoney(amount + bonus)') && dpBlk.indexOf("_gbSt === 'failed'") < dpBlk.indexOf('formatMoney(amount + bonus)'));
+  const gbL = adm.slice(adm.indexOf('async function loadGeneralDepositBonusCfg'), adm.indexOf('async function saveGeneralDepositBonusCfg'));
+  t('#127b panel: la card del bono general queda en SOLO LECTURA para quien no es admin general',
+    /const ro = currentAdmin\?\.role !== 'admin';/.test(gbL) && gbL.includes("el.disabled = ro") && gbL.includes("sb.style.display = ro ? 'none' : ''") &&
+    /async function saveGeneralDepositBonusCfg\(\) \{\s*if \(currentAdmin\?\.role !== 'admin'\)/.test(adm));
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'adminprivado2026', 'index.html'), 'utf8');
+  t('#127b panel: el botón de guardar y la nota de solo lectura existen en el HTML', html.includes('id="gbSaveBtn"') && html.includes('id="gbReadOnlyNote"'));
+
+  // #127b hgcash: un bono app AMBIGUO frena la cascada (blockOthers) — se corre la función real con dobles.
+  {
+    const H = { credit: null, creditCalls: 0, alerts: [], notes: [], updates: 0, txs: 0, txThrows: false };
+    const hctx = {
+      console, Date, Math, Number, String, Object, Promise,
+      setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 5)),
+      logger: { info() {}, warn() {}, error() {} },
+      HGCASH_APP_BONUS_DEFAULTS: {}, HGCASH_APP_BONUS_SKIP_BALANCE_ARS: 5000,
+      HGCASH_APP_BONUS_20_UNTIL: new Date('2026-08-31T23:59:59.999-03:00'),
+      getHgcashAppBonusConfig: async () => ({ firstEnabled: true, firstPct: 100, firstCapARS: 5000, firstExcessPct: 20, allEnabled: false, allPct: 20 }),
+      _rouletteHasAppInstalled: () => true,
+      _installBonusDeviceFree: async () => false,
+      _hgcashFirstBonusAmount: (a) => Math.min(a, 5000),
+      User: { findOneAndUpdate: async () => ({ id: 'u1' }), updateOne: async () => { H.updates++; } },
+      Transaction: { create: async () => { if (H.txThrows) throw new Error('mongo caído'); H.txs++; } },
+      uuidv4: () => 'id',
+      jugaygana: { creditUserBalanceVerified: async () => { H.creditCalls++; return typeof H.credit === 'function' ? H.credit() : H.credit; }, errToString: (e) => String(e) },
+      _alertMoneyAmbiguous: async (...a) => { H.alerts.push(a); },
+      _emitAdminOnlyChatNote: async (u, n, txt) => { H.notes.push(txt); }
+    };
+    vm.createContext(hctx);
+    vm.runInContext(cut('_hgcashApplyAppBonus') + '\nthis.fn = _hgcashApplyAppBonus;', hctx);
+    const hu = { id: 'u1', username: 'pepe', jugayganaUserId: 1 };
+    const reset = (c) => { H.credit = c; H.creditCalls = 0; H.alerts = []; H.notes = []; H.updates = 0; H.txs = 0; H.txThrows = false; };
+    reset({ success: false, ambiguous: true, error: 'timeout' });
+    let hr = await hctx.fn(hu, 3000, null);
+    t('#127b hgcash: bono app AMBIGUO ⇒ blockOthers + alerta 🛑, sin reintento y sin devolver el cupón',
+      hr.applied === false && hr.blockOthers === true && H.alerts.length === 1 && H.creditCalls === 1 && H.updates === 0);
+    reset(() => Promise.reject(new Error('socket hang up')));
+    hr = await hctx.fn(hu, 3000, null);
+    t('#127b hgcash: excepción del cliente en el bono app ⇒ AMBIGUO ⇒ blockOthers', hr.blockOthers === true && H.alerts.length === 1 && H.creditCalls === 1);
+    reset({ success: true, data: { transfer_id: 't1' } }); H.txThrows = true;
+    hr = await hctx.fn(hu, 3000, null);
+    t('#127b hgcash: excepción DESPUÉS de acreditar el bono app ⇒ blockOthers (no se suma otro bono)', hr.applied === false && hr.blockOthers === true && H.creditCalls === 1);
+    reset({ success: false, error: 'rechazado' });
+    hr = await hctx.fn(hu, 3000, null);
+    t('#127b hgcash: fallo LIMPIO del bono app ⇒ sin blockOthers (sigue la cascada) y el cupón vuelve', !hr.blockOthers && hr.applied === false && H.updates === 1 && H.alerts.length === 0);
+    reset({ success: true, data: { transfer_id: 't2' } });
+    hr = await hctx.fn(hu, 3000, null);
+    t('#127b hgcash: bono app OK ⇒ applied', hr.applied === true && hr.amount === 3000 && H.txs === 1);
+  }
+  const hgC = hg.slice(hg.indexOf('try { appBonus = await _hgcashApplyAppBonus'));
+  t('#127b hgcash: ruleta e historia miran blockOthers y el lote también', (hgC.match(/if \(!appBonus\.applied && !appBonus\.blockOthers\)/g) || []).length >= 2 && hgC.includes('(appBonus.applied || appBonus.blockOthers) ? { claimed: false }'));
+
   const dups = (src.match(/^(async )?function [A-Za-z0-9_$]+/gm) || []).map((s) => s.split(' ').pop());
   t('ninguna función declarada dos veces en server.js', new Set(dups).size === dups.length);
 

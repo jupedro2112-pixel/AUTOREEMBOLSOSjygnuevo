@@ -792,7 +792,8 @@
                                 <div class="form-group" style="flex:1;min-width:190px;"><label>Sin bono si ya tiene este saldo o más ($, 0 = no mirar)</label><input type="number" id="gbMaxBal" min="0" placeholder="0"></div>
                             </div>
                             <div id="gbPreview" style="font-size:12px;color:#ffd479;margin:0 0 8px;"></div>
-                            <button type="button" class="btn-primary" onclick="saveGeneralDepositBonusCfg()">💾 Guardar bono general de carga</button>
+                            <div id="gbReadOnlyNote" style="display:none;font-size:12px;color:#aaa;margin:0 0 8px;">🔒 Solo lectura: el bono general lo cambia solo el admin general.</div>
+                            <button type="button" class="btn-primary" id="gbSaveBtn" onclick="saveGeneralDepositBonusCfg()">💾 Guardar bono general de carga</button>
                         </div>
 
                         <!-- Premios del Fueguito (solo admin general) -->

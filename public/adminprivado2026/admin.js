@@ -3314,11 +3314,23 @@ async function handleDeposit() {
         // Si el backend reporta que el bonus se solicitó pero no se aplicó
         // en JUGAYGANA, mostramos un toast destacado al agente para que sepa
         // que tiene que reintentar el bonus manualmente. La carga sí entró.
+        // #127b: el BONO GENERAL de carga puede reemplazar el bonus tipeado (si es mayor) o entrar sin bonus tipeado: el toast
+        // muestra el bono REAL que informa el backend (data.generalBonus), nunca el que tipeó el cajero.
+        const _gbSt = data.generalBonusStatus || null;
+        const _gbRepl = Number(data.replacedAgentBonus) || 0;
         if (data.bonusRequested === true && data.bonusApplied === false) {
             showToast(
                 `⚠️ Carga $${amount} OK, pero BONUS $${bonus} NO se aplicó (${data.bonusError || 'JUGAYGANA intermitente'}). Reintentá el bonus desde el botón "Bonus".`,
                 'error'
             );
+        } else if (data.generalBonus && Number(data.generalBonus.amount) > 0) {
+            const _gAmt = Number(data.generalBonus.amount);
+            showToast(`Depósito de ${formatMoney(amount + _gAmt)} realizado (incluye BONO GENERAL +${data.generalBonus.pct}%: ${formatMoney(_gAmt)}${_gbRepl > 0 ? `, en lugar de tu bonus de ${formatMoney(_gbRepl)}` : ''})`, 'success');
+        } else if (_gbSt === 'pending' || _gbSt === 'ambiguous' || _gbSt === 'unknown') {
+            // La carga entró; el bono general NO está confirmado (segundo plano o ambiguo): no afirmar que entró ningún bonus.
+            showToast(`Carga de ${formatMoney(amount)} realizada. El BONO GENERAL todavía NO está confirmado${_gbRepl > 0 ? ` y tu bonus de ${formatMoney(_gbRepl)} NO se cargó` : ''}: mirá la nota del chat y NO cargues nada a mano hasta verificarlo.`, 'warning');
+        } else if (_gbSt === 'failed') {
+            showToast(`Carga de ${formatMoney(amount)} realizada, pero el BONO GENERAL NO se pudo acreditar (mirá la nota del chat).`, 'warning');
         } else {
             showToast(`Depósito de ${formatMoney(amount + bonus)} realizado`, 'success');
         }
@@ -6463,10 +6475,17 @@ async function loadGeneralDepositBonusCfg() {
         const set = (id, v) => { const el = document.getElementById(id); if (el) { el.value = v == null ? '' : v; if (!el._wired) { el._wired = true; el.addEventListener('input', () => { _gbState.expired = false; _gbPreview(); }); } } };
         set('gbPct', c.pct); set('gbCap', c.capArs); set('gbExcess', c.excessPct); set('gbUntil', c.untilDate); set('gbMaxBal', c.maxBalanceArs || '');
         const en = document.getElementById('gbEnabled'); if (en) en.checked = c.enabled === true;
+        // #127b: el GET lo ve todo el staff, pero guardar es solo del admin general (el POST da 403): para los demás roles la card
+        // queda en SOLO LECTURA (campos deshabilitados, sin botón de guardar).
+        const ro = currentAdmin?.role !== 'admin';
+        ['gbEnabled', 'gbPct', 'gbCap', 'gbExcess', 'gbUntil', 'gbMaxBal'].forEach((id) => { const el = document.getElementById(id); if (el) el.disabled = ro; });
+        const sb = document.getElementById('gbSaveBtn'); if (sb) sb.style.display = ro ? 'none' : '';
+        const rn = document.getElementById('gbReadOnlyNote'); if (rn) rn.style.display = ro ? '' : 'none';
         _gbPreview();
     } catch (_) { if (form) form.style.display = 'none'; if (header) header.style.display = 'none'; }
 }
 async function saveGeneralDepositBonusCfg() {
+    if (currentAdmin?.role !== 'admin') { showToast('Solo el admin general puede cambiar el bono general', 'error'); return; } // #127b
     try {
         const body = Object.assign({ enabled: !!(document.getElementById('gbEnabled') || {}).checked }, _gbVals());
         const r = await authFetch('/api/admin/general-deposit-bonus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
