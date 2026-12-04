@@ -895,3 +895,36 @@ Cualquier rol del panel menos `comunidad` cambia la cuenta que ve el cliente con
 `POST /api/admin/bank-in-use` (`_bankCanSwitch`). Todo cambio MANUAL (ese botón, la barra, o "USAR ESTA" en las cards de hgcash/Finpro)
 queda en `Config['bankSwitchLog']` vía `_bankSwitchLog` (quién, rol, hora, de cuál a cuál); se lee con `GET /api/admin/bank-in-use/log`.
 Un camino nuevo que cambie la cuenta en uso a mano tiene que llamar a `_bankSwitchLog`.
+
+## 12. Bono general de carga (#127, réplica #267/#268/#270 de BUFFALOGIROX)
+
+`Config['generalDepositBonus'] = { enabled, pct, capArs, excessPct, untilDate, maxBalanceArs }` → `getGeneralDepositBonusConfig()`
+(`active` = prendido + % > 0 + antes del fin del día `untilDate` en hora argentina, `_generalBonusUntilMs`). Default APAGADO; para
+activarlo la fecha es obligatoria (máx. ~3 meses) y se apaga solo. Card "🎉 Bono general de carga" en COMANDOS (`loadGeneralDepositBonusCfg`
+/ `saveGeneralDepositBonusCfg` en `admin.js`); `GET /api/admin/general-deposit-bonus` (staff) y `POST` (solo `role === 'admin'`).
+Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`% del resto, en pesos enteros (el ×100 lo hace `jugaygana.js`).
+
+- **Decisión ANTES de la carga — `_generalBonusPlan(user, monto, { origin, agentBonus })`:** va EL MAYOR. Compite contra el bonus que tipeó
+  el cajero (carga manual) o, sin bonus del cajero, contra el bono automático que la cascada de siempre iba a dar
+  (`_peekAutoBonusCompetitor`, solo LEE, mismo orden: [hgcash: bono app 100%/20%] → % de la ruleta → historia → lote). Empate o menor ⇒ no
+  va. Si no se pueden leer los otros bonos ⇒ no va el general (queda la cascada). Con `maxBalanceArs > 0` y solo si el general iba a ganar,
+  se lee el saldo previo (`jugayganaMovements.getUserBalance`, tope `GENERAL_BONUS_BALANCE_TIMEOUT_MS` = 3 s): saldo ≥ tope ⇒ no va
+  (`skippedNote`); sin respuesta / ilegible ⇒ va CON el bono y deja `uncheckedNote`. Las notas las emite el llamador con la carga acreditada.
+- **Crédito DESPUÉS de la carga — `_applyGeneralBonusOnDeposit(ctx)`:** a diferencia de 1girox, en JUGAYGANA el bono es otra operación de
+  plata: `jugaygana.creditUserBalanceVerified` (una sola vez; ambiguo ⇒ `_alertMoneyAmbiguous`, nunca reintento; excepción = ambiguo; fallo
+  limpio ⇒ nota "aplicalo a mano"). OK ⇒ `Transaction` `type:'bonus'`, `metadata.source:'general_deposit_bonus'`, `appliedOnDeposit`
+  (`_recordAppliedBonusTx` kind `general_deposit`). No hay cupón que reservar (el general es una regla, no un premio del cliente); cada
+  carga lo llama una vez y en hgcash el candado `HgcashCharge` impide cargar dos veces la misma transferencia.
+- **Carga manual (`/api/admin/deposit`):** `_gbWin` ⇒ el bonus del cajero (si era menor) NO se acredita (`_gbReplacedAgent`), el general
+  corre con el mismo esquema de espera que la ruleta/historia/lote (`LOTE_MANUAL_WAIT_MS`, cierre en segundo plano con
+  `/sys_general_bonus_late`) y la cascada ruleta/historia/lote NO corre aunque el general falle. `_generalClaim` excluye: marcar usada la
+  promo vigente, consumir ruleta/historia, limpiar el premio del fueguito y la Transaction "Bonificación incluida". El panel recibe
+  `bonusRequested/bonusApplied:false` solo si el general que reemplazó al bonus del cajero falló LIMPIO (si quedó ambiguo o en segundo plano
+  no: "reintentá el bonus" podría pagar dos veces). Se aplica a toda carga manual, también "sin transferencia" (decisión del owner en la fuente).
+- **Carga automática (`hgcashAutoCarga`, hgcash y Finpro):** plan después del candado `HgcashCharge` y de la red de seguridad, antes de
+  `depositToUser`; con `_hgGbWin` NO se llama a `_hgcashApplyAppBonus` (el cupón 100% queda para otra carga) y `appBonus.blockOthers`
+  frena ruleta/historia/lote (aplicado o no). Mensaje al cliente: línea `/sys_deposit_general_bonus`.
+- **No aplica de la fuente:** rollover propio (`rolloverX`; JUGAYGANA no tiene), límites `fixed_min/fixed_max` de bono (#270) y el camino
+  "carga devuelta como duplicada" (#270b): acá un duplicado lo frena `HgcashCharge` ANTES de cargar y el bono es una operación aparte.
+- **Tope 30% de lo automático:** el general queda EXENTO (como los lotes): lo configura a mano el admin general con fecha de fin.
+- Test en frío: `node scripts/test-general-bonus.js`.

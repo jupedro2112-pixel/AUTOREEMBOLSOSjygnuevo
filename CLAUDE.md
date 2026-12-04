@@ -110,6 +110,12 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   y `BONUS_STRATEGY_DISABLED` (server.js) + `CHARGE_BONUSES_DISABLED`
   (notificationRulesService) + bonos de encuesta con `bDays=[]`. Tope 30% en TODO lo
   automático (cap de lectura en `_getActivePromoBonus` incluido).
+- **Bono general de carga (#127, réplica #267/#268/#270 de BUFFALOGIROX):** `Config['generalDepositBonus']` (COMANDOS → 🎉, APAGADO por
+  defecto, fecha de fin obligatoria, se apaga solo; exento del tope 30% como los lotes). Se decide ANTES de cargar con `_generalBonusPlan`
+  (va EL MAYOR contra el bonus del cajero o el primer bono de la cascada; tope de saldo con lectura de 3 s) y se acredita DESPUÉS con
+  `_applyGeneralBonusOnDeposit` (crédito verificado aparte; ambiguo = alerta). Si gana, la cascada (bono app / ruleta / historia / lote)
+  NO corre ni se consume. Un bono automático NUEVO en la carga tiene que sumarse a `_peekAutoBonusCompetitor` (mismo orden que la
+  cascada) y respetar `_gbWin` / `_hgGbWin`. Sin rollover (JUGAYGANA no tiene). Test: `node scripts/test-general-bonus.js`.
 - **Multi-instancia (AWS EB):** los crons son `setInterval` en CADA instancia; su
   idempotencia depende de índices únicos (EncuestaFire.slotKey, InactividadFire.fireKey,
   HgcashCharge.chargeKey, DailyRouletteSpin userId+dateKey). No quitar esos índices.

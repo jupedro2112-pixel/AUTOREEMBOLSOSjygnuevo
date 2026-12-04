@@ -5451,6 +5451,7 @@ async function loadCBUConfig() {
     // Cargar los rangos de reembolso (solo admin general)
     loadRefundTiers();
     loadHgAppBonus(); // #108 bonos automáticos hgcash
+    loadGeneralDepositBonusCfg(); // #127 bono general de carga
     // #115 Funciones replicadas de PICA ROJA (interruptores) + modo de registro (solo admin general)
     loadFeaturesCard();
     loadRegistrationMode();
@@ -6430,6 +6431,55 @@ async function saveHgAppBonus() {
         showToast(e.message || 'Error al guardar bonos', 'error');
     }
 }
+
+// ---- #127 Bono general de carga (COMANDOS; réplica #267/#268 de BUFFALOGIROX, sin rollover: JUGAYGANA no lo tiene) ----
+let _gbState = { active: false, expired: false };
+function _gbVals() {
+    const v = (id) => { const el = document.getElementById(id); return el ? String(el.value).trim() : ''; };
+    return { pct: Math.round(Number(v('gbPct')) || 0), capArs: Math.round(Number(v('gbCap')) || 0), excessPct: Math.round(Number(v('gbExcess')) || 0),
+        untilDate: v('gbUntil'), maxBalanceArs: Math.round(Number(v('gbMaxBal')) || 0) };
+}
+function _gbPreview() {
+    const el = document.getElementById('gbPreview'); if (!el) return;
+    const c = _gbVals();
+    const money = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('es-AR');
+    const bonus = (a) => { const cap = c.capArs > 0 ? c.capArs : a; return Math.floor(Math.min(a, cap) * c.pct / 100 + Math.max(0, a - cap) * c.excessPct / 100); };
+    const ex = c.capArs > 0 ? c.capArs * 2 : 20000;
+    el.textContent = (c.capArs > 0 ? c.pct + '% hasta ' + money(c.capArs) + ' de carga y ' + c.excessPct + '% sobre el resto. ' : c.pct + '% sobre toda la carga. ') +
+        'Ejemplo: carga ' + money(ex) + ' → ' + money(bonus(ex)) + ' de bono.' + (c.maxBalanceArs > 0 ? ' Solo si el cliente tiene menos de ' + money(c.maxBalanceArs) + ' de saldo al cargar.' : '');
+    const en = document.getElementById('gbEnabled'), lb = document.getElementById('gbEnabledLabel');
+    if (lb) lb.innerHTML = en && en.checked
+        ? (_gbState.expired ? '<b style="color:#f59e0b;">VENCIDO</b> — la fecha ya pasó: no se está aplicando. Poné una fecha nueva y guardá.'
+            : '<b style="color:#4ade80;">ACTIVADO</b> — se suma solo en todas las cargas' + (c.untilDate ? ' hasta el ' + c.untilDate.split('-').reverse().join('/') + ' inclusive' : ''))
+        : '<b style="color:#f87171;">DESACTIVADO</b> — las cargas van sin este bono';
+}
+async function loadGeneralDepositBonusCfg() {
+    const form = document.getElementById('genBonusForm'), header = document.getElementById('genBonusHeader');
+    try {
+        const r = await authFetch('/api/admin/general-deposit-bonus');
+        if (!r.ok) { if (form) form.style.display = 'none'; if (header) header.style.display = 'none'; return; }
+        const c = await r.json();
+        _gbState = { active: !!c.active, expired: !!c.expired };
+        const set = (id, v) => { const el = document.getElementById(id); if (el) { el.value = v == null ? '' : v; if (!el._wired) { el._wired = true; el.addEventListener('input', () => { _gbState.expired = false; _gbPreview(); }); } } };
+        set('gbPct', c.pct); set('gbCap', c.capArs); set('gbExcess', c.excessPct); set('gbUntil', c.untilDate); set('gbMaxBal', c.maxBalanceArs || '');
+        const en = document.getElementById('gbEnabled'); if (en) en.checked = c.enabled === true;
+        _gbPreview();
+    } catch (_) { if (form) form.style.display = 'none'; if (header) header.style.display = 'none'; }
+}
+async function saveGeneralDepositBonusCfg() {
+    try {
+        const body = Object.assign({ enabled: !!(document.getElementById('gbEnabled') || {}).checked }, _gbVals());
+        const r = await authFetch('/api/admin/general-deposit-bonus', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { showToast(j.error || 'No se pudo guardar', 'error'); return; }
+        _gbState.active = !!j.active; _gbState.expired = !!j.expired;
+        showToast(j.active ? '✅ Bono general ACTIVADO: ' + j.pct + '% en todas las cargas hasta el ' + String(j.untilDate || '').split('-').reverse().join('/') : '⛔ Bono general DESACTIVADO (guardado)', 'success');
+        _gbPreview();
+    } catch (_) { showToast('Error de conexión', 'error'); }
+}
+window.loadGeneralDepositBonusCfg = loadGeneralDepositBonusCfg;
+window.saveGeneralDepositBonusCfg = saveGeneralDepositBonusCfg;
+window._gbPreview = _gbPreview;
 
 // ====== Premios del Fueguito (solo admin general) ======
 async function loadFireMilestones() {

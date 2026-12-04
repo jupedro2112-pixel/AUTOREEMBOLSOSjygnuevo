@@ -4,7 +4,47 @@
 > commit por commit está en `git log --oneline`. Esto captura decisiones, umbrales de
 > negocio y pendientes que NO se ven leyendo el código.
 >
-> **Última actualización: 2026-11-25**
+> **Última actualización: 2026-12-04**
+
+## Sesión 2026-12-04
+
+### 127. 🎉 Bono general de carga: un % en TODAS las cargas hasta una fecha, sin cargarlo a mano — réplica #267/#268/#270/#270b de BUFFALOGIROX — admin-sw v50
+- **Pedido (owner, en BUFFALOGIROX):** "un 20% en todas las cargas hasta el 30 sin que se tenga que cargar manual; si tiene varios bonos, el
+  mayor; tope de plata por carga y un % para el resto" (#267) + "si ya tiene cierto saldo, esa carga va sin bono" (#268), con las
+  correcciones de sus dos auditorías (#270/#270b). Replicado acá adaptándolo a JUGAYGANA.
+- **Qué se hizo:** `Config['generalDepositBonus'] = { enabled, pct, capArs, excessPct, untilDate, maxBalanceArs }`, APAGADO por defecto,
+  fecha de fin obligatoria (vale hasta las 23:59:59 ART de ese día, máx. ~3 meses; fechas inexistentes rechazadas), se apaga solo. Card
+  "🎉 Bono general de carga" en COMANDOS (debajo de "Bonos automáticos hgcash"); `GET/POST /api/admin/general-deposit-bonus` (POST solo admin
+  general). Dos comandos nuevos editables: `/sys_deposit_general_bonus` (línea en el mensaje de la carga) y `/sys_general_bonus_late`
+  (aviso aparte si JUGAYGANA tardó).
+- **Cómo se engancha (adaptación — acá no hay `_pendingBonusFor`):** el bono en JUGAYGANA es una operación de plata APARTE de la carga.
+  `_generalBonusPlan` decide ANTES de cargar (va EL MAYOR contra el bonus que tipeó el cajero o contra el primer bono que la cascada iba a
+  dar: [hgcash: bono app] → ruleta → historia → lote, leído con `_peekAutoBonusCompetitor` sin reservar nada; empate ⇒ queda lo de antes) y
+  lee el saldo previo si hay tope de saldo (3 s; sin respuesta va CON el bono y avisa). `_applyGeneralBonusOnDeposit` lo acredita DESPUÉS
+  con `creditUserBalanceVerified` (ambiguo ⇒ `_alertMoneyAmbiguous`, sin reintento; fallo limpio ⇒ nota "aplicalo a mano") y deja la
+  Transaction `bonus` `general_deposit_bonus`. Si gana, la cascada NO corre (aunque el general falle) y ningún otro bono se reserva ni se
+  consume (cupón 100% de la app, ruleta, historia, lote, promo vigente, premio del fueguito: siguen vivos para la próxima).
+  - Carga manual: el general reemplaza a un bonus MENOR tipeado por el cajero (no se cargan los dos; nota interna); uno mayor o igual va como
+    siempre. Mismo esquema de espera/segundo plano que la ruleta (`LOTE_MANUAL_WAIT_MS`). El toast rojo "reintentá el bonus" solo sale si el
+    general que reemplazó al del cajero falló LIMPIO. Vale también para las cargas "sin transferencia" (decisión del owner en la fuente).
+  - Carga automática (`hgcashAutoCarga`, hgcash y Finpro): el plan va después del candado `HgcashCharge` y de la red de seguridad.
+- **No aplica de la fuente (y por qué):** rollover propio (JUGAYGANA no tiene multiplicador: el campo no existe acá); límites
+  `fixed_min/fixed_max` del bono (#270: eran de 1girox, que rechazaba la carga entera); el camino "carga devuelta como duplicada" (#270b): acá
+  la plataforma no devuelve "duplicate", una transferencia repetida la frena `HgcashCharge` ANTES de cargar y el bono es otra operación, así
+  que no hay "bono informado por la plataforma" que comparar. Reserva atómica: no hay cupón que reservar (el general es una regla, no un
+  premio del cliente); cada carga lo llama una sola vez.
+- **Tope 30% de lo automático:** el general queda EXENTO, igual que los lotes: lo configura a mano el admin general, con fecha de fin, y
+  el pedido del owner era justamente elegir el %. Si se quiere el tope, es una línea en `getGeneralDepositBonusConfig` / el POST.
+- **De paso:** en la carga manual el bono de HISTORIA se registraba DOS veces en Transacciones (su `story_bonus` + "Bonificación incluida en
+  depósito"): la condición ahora excluye `_storyClaim` (y `_generalClaim`). Sin tocar: el bono de historia sigue limpiando el premio
+  pendiente del fueguito (la ruleta y el lote no); en hgcash, un bono app AMBIGUO no frena la ruleta/historia/lote (anterior a este cambio).
+- **Validación:** `node --check` (server.js, admin.js, admin-sw.js), `node scripts/check-tdz.js`, grep de funciones duplicadas vacío y los
+  7 `scripts/test-*.js` en verde; nuevo `scripts/test-general-bonus.js` (68 casos: fechas, cálculo, config, "va el mayor" contra cajero /
+  ruleta / historia / lote / bono app, tope de saldo con JUGAYGANA colgada, crédito OK / ambiguo / excepción / fallo limpio, y el enganche
+  en los dos llamadores).
+- **NO probado:** contra JUGAYGANA real, con una carga real, el panel en un navegador ni el server levantado (no hay node_modules). La lectura
+  de saldo usa `getUserInfoByName`, que colapsa "falló" con "no existe": en los dos casos el bono va igual y queda el aviso. Dos cargas
+  simultáneas del mismo cliente leen el mismo saldo previo (como en la fuente). La PWA no muestra ningún cartel del bono general.
 
 ## Sesión 2026-11-25
 
