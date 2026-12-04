@@ -174,7 +174,10 @@ function safeTokenFingerprint(token, isStaticSecret = false) {
  *
  * @returns {{ token: string|null, source: string, cookie: string|null }}
  */
-async function getActiveToken() {
+async function getActiveToken(opts) {
+  // #128b: `opts.quiet` (sólo lo pasa la lectura de SORTEOS, cientos de consultas por pasada) baja los logs `info` de esta función a
+  // `debug`. Sin `opts` el comportamiento es EXACTAMENTE el de siempre (reembolsos / referidos no cambian).
+  const logI = (opts && opts.quiet) ? logger.debug.bind(logger) : logger.info.bind(logger);
   // 1. API key estática (override opcional)
   if (JUGAYGANA_API_KEY) {
     logger.debug('[ReferralRevenue] Usando JUGAYGANA_API_KEY como token estático (override)');
@@ -186,7 +189,7 @@ async function getActiveToken() {
   const tokenBeforeEnsure = jugayganaService.getSessionToken();
   const sessionWasCached = !!tokenBeforeEnsure;
 
-  logger.info(
+  logI(
     `[ReferralRevenue] Obteniendo sesión de jugayganaService (PLATFORM_USER/PLATFORM_PASS) para revenue | ` +
     `sesionPrevia=${sessionWasCached ? 'reutilizada' : 'login-fresco'}`
   );
@@ -195,7 +198,7 @@ async function getActiveToken() {
   if (sessionOk) {
     const token = jugayganaService.getSessionToken();
     const sessionReused = sessionWasCached && token === tokenBeforeEnsure;
-    logger.info(
+    logI(
       `[ReferralRevenue] jugayganaService.ensureSession() exitoso | ` +
       `tokenPresente=${!!token} ` +
       `tokenSource=jugayganaService sessionState=${sessionReused ? 'reutilizada' : 'login-fresco'} ` +
@@ -221,7 +224,7 @@ async function getActiveToken() {
 
   // 3. Fallback opcional: login REST JSON a JUGAYGANA_REPORTS_LOGIN_URL (si está configurado)
   if (REPORTS_LOGIN_URL && REPORTS_USER && REPORTS_PASS) {
-    logger.info(
+    logI(
       `[ReferralRevenue] jugayganaService no pudo obtener token. ` +
       `Intentando login REST JSON en JUGAYGANA_REPORTS_LOGIN_URL (fallback) | ` +
       `url=${REPORTS_LOGIN_URL} user=${REPORTS_USER} loginBodyField=${REPORTS_LOGIN_BODY_FIELD}`
@@ -245,7 +248,7 @@ async function getActiveToken() {
                       data?.data?.token || data?.data?.access_token ||
                       data?.result?.token || data?.jwt || data?.authToken;
         if (token) {
-          logger.info(
+          logI(
             `[ReferralRevenue] Login REST JSON en JUGAYGANA_REPORTS_LOGIN_URL exitoso | ` +
             `tokenSource=reports:dedicated-login`
           );
@@ -699,7 +702,52 @@ async function getUserNetwinForDateRange(username, jugayganaUserId, fromDate, to
   }
 }
 
+/**
+ * SORTEOS (#128b): lo APOSTADO (`totals.ARS.total_bets`) de un usuario en un rango de fechas.
+ * Función APARTE y sólo para los sorteos: NO cambia nada de `getUserNetwinForDateRange` / `getUserRevenueForPeriod`
+ * (reembolsos y referidos siguen igual). Diferencias a propósito:
+ *   - sin logs `info` por consulta (el motor de sorteos hace cientos por pasada): sólo `debug`;
+ *   - ESTRICTA: una respuesta 200 que no trae `totals` NO es "apostó 0", es una lectura fallida (`success:false`);
+ *     `totals` presente pero sin la moneda (jugador sin juego en el rango) sí es un 0 válido (`noCurrency:true`).
+ * @returns {Object} { success:true, totalBets, noCurrency } o { success:false, error, noId? }
+ */
+async function getUserWageredForDateRange(username, jugayganaUserId, fromDate, toDate) {
+  if (jugayganaUserId === null || jugayganaUserId === undefined) return { success: false, noId: true, error: 'sin id de JUGAYGANA' };
+  const fromFormatted = formatRevenueDate(fromDate, Math.floor(fromDate.getTime() / 1000));
+  const toFormatted = formatRevenueDate(toDate, Math.floor(toDate.getTime() / 1000));
+  const authInfo = await getActiveToken({ quiet: true });
+  if (!authInfo.token) return { success: false, error: 'No hay sesión válida en JUGAYGANA.' };
+  try {
+    const body = {
+      [REVENUE_CHILD_USER_ID_FIELD]: jugayganaUserId,
+      [REVENUE_DATE_FROM_FIELD]: fromFormatted,
+      [REVENUE_DATE_TO_FIELD]: toFormatted
+    };
+    if (REPORTS_TOKEN_IN_BODY && authInfo.token) body.token = authInfo.token;
+    const resp = await reportsClient.post(ADMIN_API_URL, body, { headers: { 'Content-Type': 'application/json', 'X-Token': authInfo.token }, validateStatus: () => true }); // mismos headers que buildAuthHeaders (sin su log)
+    if (resp.status !== 200) return { success: false, error: `HTTP ${resp.status}`, statusCode: resp.status };
+    const data = resp.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return { success: false, error: 'respuesta sin formato (HTML / vacía)' };
+    if ('success' in data && !data.success) return { success: false, error: 'respuesta no exitosa del endpoint' };
+    const inner = (data.data && typeof data.data === 'object') ? data.data : data;
+    const totals = inner ? inner.totals : undefined;
+    if (totals === undefined || totals === null || typeof totals !== 'object') return { success: false, error: 'respuesta sin totales' };
+    const cur = Array.isArray(totals) ? undefined : totals.ARS;
+    if (cur === undefined || cur === null) {
+      logger.debug(`[ReferralRevenue] [Sorteos] ${username} (${jugayganaUserId}): totales sin ARS => apostado 0`);
+      return { success: true, totalBets: 0, noCurrency: true };
+    }
+    const cents = typeof cur === 'object' ? Number(cur.total_bets) : NaN;
+    if (cur.total_bets === undefined || cur.total_bets === null || !Number.isFinite(cents) || cents < 0) return { success: false, error: 'totales sin total_bets' };
+    logger.debug(`[ReferralRevenue] [Sorteos] ${username} (${jugayganaUserId}): apostado $${(cents / 100).toFixed(2)}`);
+    return { success: true, totalBets: cents / 100, noCurrency: false };
+  } catch (err) {
+    return { success: false, error: err.message };
+  }
+}
+
 module.exports = {
   getUserRevenueForPeriod,
-  getUserNetwinForDateRange
+  getUserNetwinForDateRange,
+  getUserWageredForDateRange
 };

@@ -20,7 +20,8 @@
 const crypto = require('crypto');
 const DAY = 86400000;
 // #271b (auditoría): tiempos del sorteo verificable, en UN lugar (los usan el motor, las rutas y las Bases).
-const FREEZE_H = 6;       // la huella del 1° premio / SORTEO EXTRA se publica 6 h después del cierre (último día ya puntuado)
+const FREEZE_H = 6;       // la huella del 1° premio / SORTEO EXTRA se publica como MUY TEMPRANO 6 h después del cierre
+const FINAL_WAIT_H = 24;  // #128b (JUGAYGANA): la huella AUTOMÁTICA del 1° premio espera las lecturas finales de lo apostado de los anotados, como mucho hasta 24 h después del cierre (siempre < revealAt − MIN_GAP_H)
 const REVEAL_H = 48;      // la semilla del 1° premio se revela 48 h después de la hora de publicación (`publishAt`)
 const MIN_GAP_H = 12;     // entre publicar la huella y revelar la semilla tienen que pasar al menos 12 h (todos los sorteos)
 const MID_REVEAL_HOUR = 20; // quincenales: huella al empezar el día, semilla desde las 20 h ART
@@ -37,7 +38,7 @@ function defaults() {
   };
   return {
     enabled: false, // #271: con la función recién prendida los sorteos NO se ven en la app hasta que el admin general cargue premios/fechas y tilde "Sorteos visibles en la app"
-    requirements: { app: true, notif: true, telegram: false, phone: true, deposit: true, week: true }, // + celular verificado · + cuenta con 7 días · `telegram` (Comunidad) NO existe en esta app: queda siempre apagado
+    requirements: { app: true, notif: true, telegram: false, phone: true, deposit: true, week: true }, // + celular verificado · + cuenta con 7 días · `telegram` = unirse a la COMUNIDAD (link del canal de la sección Comunidad; apagado de fábrica)
     nudge: { enabled: true },            // #271: aviso semanal (lunes) a quien carga y no se anotó al mensual
     mensual: Object.assign({}, base, {
       enabled: true, key: 'mensual', title: 'Sorteo mensual', emoji: '🏆', startMonth: '2026-11',
@@ -72,7 +73,7 @@ function pubHour(s) { const h = Number(s && s.publishHour); return Number.isInte
 function normalize(saved) {
   const d = defaults(); const s = saved && typeof saved === 'object' ? saved : {};
   const out = Object.assign({}, d, s);
-  out.requirements = Object.assign({}, d.requirements, s.requirements || {}); out.requirements.telegram = false; // sin Comunidad en esta app
+  out.requirements = Object.assign({}, d.requirements, s.requirements || {}); out.requirements.telegram = out.requirements.telegram === true; // Comunidad: sólo si el admin lo tilda (el server lo ignora si no hay link cargado)
   delete out.payout; // JUGAYGANA no tiene rollover: los premios en plata van al saldo tal cual
   out.nudge = Object.assign({}, d.nudge, s.nudge || {}); out.nudge.enabled = out.nudge.enabled !== false;
   for (const k of ['mensual', 'gran']) {
@@ -211,7 +212,7 @@ function commitBlock(s, p, kind, date, now) {
   now = now ? new Date(now) : new Date();
   if (kind === 'mid') { const md = midDrawDates(s, p, now).find((x) => x.date === date); if (!md) return 'Esa fecha no es un sorteo quincenal de este período.'; if (md.status !== 'due') return 'El quincenal del ' + fmtD(date) + ' todavía no llegó.'; return null; }
   if (p.status !== 'closed') return 'El período ' + p.periodKey + ' todavía no cerró (cierra el ' + fmtDay(p.end) + ').';
-  if (now.getTime() < p.end.getTime() + FREEZE_H * 3600000) return 'La huella se publica ' + FREEZE_H + ' h después del cierre (con el último día ya puntuado).';
+  if (now.getTime() < p.end.getTime() + FREEZE_H * 3600000) return 'La huella se publica como muy temprano ' + FREEZE_H + ' h después del cierre (con el último día ya leído).';
   return null;
 }
 function revealBlock(d, p, kind, date, now) {
@@ -256,13 +257,13 @@ function terms(cfg, which, now, brand) {
   const B = String(brand || '').trim() || 'la sala'; // marca de la app (la pasa el server)
   const r = cfg.requirements || {}; const m = cfg.mensual, g = cfg.gran;
   const s = which === 'gran' ? g : m; const p = periodOf(s, now); const pay = payWindow(p.end); const rt = rulesText(s);
-  const reqs = [r.app && 'la app instalada', r.notif && 'las notificaciones activadas', r.phone && 'tu número de celular verificado en el Perfil', r.deposit && 'al menos una carga real'].filter(Boolean).join(', ');
+  const reqs = [r.app && 'la app instalada', r.notif && 'las notificaciones activadas', r.telegram && 'estar unido a nuestra Comunidad (ahí anunciamos los ganadores)', r.phone && 'tu número de celular verificado en el Perfil', r.deposit && 'al menos una carga real'].filter(Boolean).join(', ');
   const pub = fmtDay(p.publishAt) + ' a las ' + pubHour(s) + ':00 h'; const rev = fmtDay(p.revealAt) + ' a las ' + pubHour(s) + ':00 h';
   const P = s.prizes || []; const p1 = P[0] || {}, p2 = P[1] || {}, p3 = P[2] || {};
   const nm = (x) => x.name + (x.value ? ' (' + x.value + ')' : '');
   const mids = midDrawDates(s, p, now);
   const out = [];
-  out.push({ t: 'Cómo funciona, paso a paso', d: '1) Te anotás en esta pantalla (una sola vez). 2) Cargás y jugás como siempre: cada apuesta suma PUNTOS y cada día con carga y cada ' + (s.tickets || {}).per + ' puntos de juego te emiten TICKETS numerados, que ves en la app. 3) El ' + fmtDay(p.end) + ' a las 23:59 h (hora argentina) cierra el período: se congelan el ranking y los tickets, y ' + FREEZE_H + ' h después se publica la HUELLA del sorteo. 4) El ' + rev + ' (' + REVEAL_H + ' h después del ' + pub + ') se revela la semilla y sale el ticket ganador del 1° premio; el 2° y el 3° son para los dos anotados con más puntos al cierre.' });
+  out.push({ t: 'Cómo funciona, paso a paso', d: '1) Te anotás en esta pantalla (una sola vez). 2) Cargás y jugás como siempre: cada apuesta suma PUNTOS y cada día con carga y cada ' + (s.tickets || {}).per + ' puntos de juego te emiten TICKETS numerados, que ves en la app. 3) El ' + fmtDay(p.end) + ' a las 23:59 h (hora argentina) cierra el período: se dejan de sumar tickets y puntos, terminamos de leer lo apostado del último día y, entre ' + FREEZE_H + ' y ' + FINAL_WAIT_H + ' h después del cierre, se congelan el ranking y la lista de tickets y se publica la HUELLA del sorteo. 4) El ' + rev + ' (' + REVEAL_H + ' h después del ' + pub + ') se revela la semilla y sale el ticket ganador del 1° premio; el 2° y el 3° son para los dos anotados con más puntos al cierre.' });
   out.push({ t: 'Fechas de este período', d: 'Del ' + fmtDay(p.start) + ' al ' + fmtDay(p.end) + ' (hora argentina). Lo jugado antes del inicio no suma. Ganadores publicados el ' + rev + '.' });
   out.push({ t: 'Puntos (ranking)', d: rt.pts + '. Lo apostado es el total de tus apuestas en el casino dentro del período. Los regalos y bonos no suman: se toma la parte de lo apostado proporcional a tus cargas reales del período (ej.: cargaste $100.000 y recibiste $50.000 entre bonos, regalos y reembolsos ⇒ cuenta 2/3 de lo apostado). El techo diario hace que la constancia valga más que una sola noche fuerte.' });
   out.push({ t: 'Tickets (1° premio)', d: rt.tickets + '. Cada ticket es un número correlativo que emite el sistema cuando lo ganás y queda a tu nombre: lo ves en "Mis tickets". Los tickets no se gastan ni se pierden hasta el sorteo final del período.' });
@@ -298,11 +299,11 @@ function explainVars(cfg, now) {
     const cuando = p.status === 'soon' ? 'Empieza el ' + fmtDay(p.start) : (p.status === 'live' ? 'En curso hasta el ' + fmtDay(p.end) : 'Cerrado');
     return s.emoji + ' ' + String(s.title).toUpperCase() + ': ' + cuando + '. El 1° premio se SORTEA entre los tickets de los anotados (más tickets, más chances; todos tienen alguna); el 2° y el 3° son para los dos anotados con más puntos. Premios: ' + pr + '.'; };
   const m = cfg.mensual, g = cfg.gran; const pm = periodOf(m, now); const req = cfg.requirements || {};
-  const reqs = [req.app && 'app instalada', req.notif && 'notificaciones activadas', req.phone && 'número de celular verificado en el Perfil', req.deposit && 'al menos una carga', req.week && 'cuenta con 7 días'].filter(Boolean).join(', ') || 'es gratis';
+  const reqs = [req.app && 'app instalada', req.notif && 'notificaciones activadas', req.telegram && 'unido a nuestra Comunidad', req.phone && 'número de celular verificado en el Perfil', req.deposit && 'al menos una carga', req.week && 'cuenta con 7 días'].filter(Boolean).join(', ') || 'es gratis';
   const rt = rulesText(m);
   const extras = [m, g].filter((s) => s.enabled && s.extra && s.extra.enabled).map((s) => '🎁 ' + (s.extra.title || 'SORTEO EXTRA') + ' del ' + s.title + ': ' + s.extra.winners + ' premios de ' + money(s.extra.amount) + ' (' + money(s.extra.amount * s.extra.winners) + ') al azar entre ' + extraWho(s.extra, extraSpan(s.key)) + '. Con semilla publicada; el premio se acredita en tu saldo.');
   return { puntos: rt.pts, tickets: rt.tickets, mensual: m.enabled ? one(m) : '', gran: g.enabled ? one(g) : '', pts: String(m.pts), ptsper: money(m.ptsPer), requisitos: reqs,
     pago: payWindow(pm.end).texto + ' (dentro de los primeros 10 días del mes siguiente al cierre)', extra: extras.length ? extras.join('\n\n') + '\n\n' : '' };
 }
 
-module.exports = { PRIZE_CREDIT_TEXT, EXTRA_METHOD, extraShuffle, idHash, pubHour, FREEZE_H, REVEAL_H, MIN_GAP_H, MID_REVEAL_HOUR, periodOfKey, prevPeriod, drawIndex, listHash, commitBlock, revealBlock, drawKey, extraKey, prizeRef, explainVars, defaults, normalize, periodOf, mask, weekOf, computePoints, commitHash, newSeed, drawNumber, midDrawDates, extraWinners, extraWho, extraSpan, rulesText, terms, payWindow, artDay, monthOf, fmtDay, money, DAY };
+module.exports = { PRIZE_CREDIT_TEXT, EXTRA_METHOD, extraShuffle, idHash, pubHour, FREEZE_H, FINAL_WAIT_H, REVEAL_H, MIN_GAP_H, MID_REVEAL_HOUR, periodOfKey, prevPeriod, drawIndex, listHash, commitBlock, revealBlock, drawKey, extraKey, prizeRef, explainVars, defaults, normalize, periodOf, mask, weekOf, computePoints, commitHash, newSeed, drawNumber, midDrawDates, extraWinners, extraWho, extraSpan, rulesText, terms, payWindow, artDay, monthOf, fmtDay, money, DAY };

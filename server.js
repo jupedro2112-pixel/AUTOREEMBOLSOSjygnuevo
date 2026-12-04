@@ -24272,8 +24272,11 @@ app.get('/api/admin/reactivacion/stats', authMiddleware, adminMiddleware, async 
 // antes del cierre, sin bloqueados / marcados / staff / multicuenta por banco) en `Config['srtfrz:<sorteo>:<hash>']` y su huella en el
 // registro; al revelar, ganador = lista[sha256(semilla|sorteo) mod cantidad] (uniforme, sin "pasar al siguiente").
 // PUNTOS: lo APOSTADO sale de JUGAYGANA (`royalty-statistics` → `total_bets`, la misma fuente del netwin de los reembolsos): UNA consulta
-// por jugador, en serie y con pausa, con tope por pasada (`SORTEO_STATS_MAX`, primero los que hace más que no se leen). Una consulta que
-// falla NO toca lo guardado de ese jugador. Los bonos/regalos que resta la proporción salen de las Transaction de esta app.
+// por jugador y tramo, en serie y con pausa, con un tope CONSERVADOR por pasada (`SORTEO_STATS_MAX`) repartido en UNA cola global entre
+// todos los sorteos (primero los anotados; siempre "hace más que no se intenta"). Una consulta que falla NO toca lo guardado de ese
+// jugador. Los bonos/regalos que resta la proporción salen de las Transaction de esta app (por userId o, si no lo tienen, por username).
+// CIERRE: la lectura FINAL de lo apostado se toma desde `SORTEO_FINAL_AFTER_H` h después del cierre; la huella automática del 1° premio
+// sale entre `FREEZE_H` y `FINAL_WAIT_H` h después del cierre (espera a los ANOTADOS sin lectura final, nunca más que eso).
 // PLATA: premios en plata (SORTEO EXTRA y quincenales) sólo desde el panel (`POST /api/admin/sorteos/:key/pay`) por
 // `jugaygana.creditUserBalanceVerified`. JUGAYGANA NO tiene reference idempotente: el "nunca dos veces" sale del pago EN PASOS local
 // (lock + `sending` antes de mandar → `credited` apenas se confirma → Transaction `srt-<ref>` → `paid` condicional). Un resultado
@@ -24293,10 +24296,15 @@ const SORTEO_REAL_DEP = { type: 'deposit', status: { $nin: ['failed', 'cancelled
 // + "cargas" que en realidad son regalos. `payout_refund` (devolución de un retiro) es plata del cliente: no cuenta como regalo.
 const SORTEO_GIFT_MATCH = { status: { $nin: ['failed', 'cancelled'] }, $or: [{ type: { $in: ['bonus', 'refund', 'fire_reward'] } }, { type: 'deposit', 'metadata.source': { $in: ['install_bonus', 'welcome_gift', 'welcome_code', 'notif_batch', 'notif_batch_auto'] } }] };
 const SORTEO_BRAND = 'VIPCARGAS'; // marca de la app en las Bases
-const SORTEO_STATS_MAX = 1500;       // consultas a JUGAYGANA por pasada del motor (entre todos los sorteos); el resto queda para la próxima
-const SORTEO_STATS_PAUSE_MS = 120;   // pausa entre consultas (JUGAYGANA es flaky: nada de ráfagas)
-const SORTEO_STATS_FAIL_STOP = 25;   // tantas fallas SEGUIDAS ⇒ JUGAYGANA está caída: se dejan de mandar consultas en esta pasada
+const SORTEO_STATS_MAX = 400;        // #128b: consultas HTTP a JUGAYGANA por pasada del motor (entre TODOS los sorteos; conservador: es el mismo host y cuenta que mueve la plata). El resto queda para la próxima
+const SORTEO_STATS_PAUSE_MS = 150;   // pausa entre jugadores (JUGAYGANA es flaky: nada de ráfagas)
+const SORTEO_STATS_REST_SHARE = 0.15; // parte del tope reservada a los NO anotados (los anotados van primero, pero el resto nunca queda sin leer)
+const SORTEO_STATS_FAIL_STOP = 25;   // tantas fallas SEGUIDAS (sin contar "sin id") ⇒ JUGAYGANA está caída: se dejan de mandar consultas en esta pasada
 const SORTEO_STATS_SEG_DAYS = 31;    // tramo máximo por consulta (el reembolso mensual ya consulta un mes entero)
+const SORTEO_NOID_RETRY_MS = 24 * 3600000;   // jugador sin id de JUGAYGANA: se vuelve a buscar una vez por día
+const SORTEO_FAIL_BACKOFF_MS = 6 * 3600000;  // jugador que falló 3 veces seguidas: se reintenta cada 6 h
+const SORTEO_FINAL_AFTER_H = 3;      // la lectura FINAL de un período cerrado se toma al menos 3 h después del cierre (lo jugado tarda en figurar)
+const SORTEO_SENDING_FRESH_MS = 20 * 60000; // un envío de premio anotado hace menos de 20 min puede seguir en vuelo: no se libera
 const SORTEO_PAY_LOCK_MS = 15 * 60000; // lock de un pago (creditUserBalanceVerified puede tardar: verifica por saldo)
 const SORTEO_BANK_STATES = ['auto_charged', 'manual_charged', 'shadow_matched', 'needs_review', 'duplicate'];
 const SORTEO_WEEK_DAYS = 7; // #1039: la cuenta tiene que tener al menos 7 días para anotarse (seguridad)
@@ -24319,6 +24327,10 @@ const _sorteoGate = async (req, res, next) => {
 function _sorteoIsGeneral(req) { return !!(req && req.user && req.user.role === 'admin'); }
 const _sorteoOwnerOnly = (req, res, next) => { if (!_sorteoIsGeneral(req)) return res.status(403).json({ error: 'Sólo el administrador general.' }); next(); };
 async function _sorteosCfg() { return sorteosRules.normalize(await getConfig('sorteos', null)); }
+// Comunidad (#128b): el requisito "unirse a la Comunidad" (apagado de fábrica) usa el link del canal de la sección COMUNIDAD
+// (`Config['communityConfig'].channelUrl`). Sin link cargado el requisito NO se pide (nadie queda trabado por un link que no existe).
+async function _sorteoCommunityUrl() { try { const c = (await getConfig('communityConfig', null)) || {}; const u = String(c.channelUrl || c.url || '').trim(); return /^https?:\/\//i.test(u) ? u : ''; } catch (_) { return ''; } }
+async function _sorteosCfgApp() { const cfg = await _sorteosCfg(); const communityUrl = await _sorteoCommunityUrl(); if (!communityUrl) cfg.requirements = Object.assign({}, cfg.requirements, { telegram: false }); return { cfg, communityUrl }; }
 // Para GUARDAR: si la base falla NO se mezcla sobre los defaults (getConfig devolvería null y se pisaría la config real).
 async function _sorteosCfgStrict() { const doc = await Config.findOne({ key: 'sorteos' }).lean(); return sorteosRules.normalize(doc ? doc.value : null); }
 let _sorteoDiag = { lastTickAt: null, lastError: null, runs: {} }; let _sorteoRunning = false;
@@ -24353,7 +24365,7 @@ async function _sorteoSendUserMsg(user, content, { metadata = null, push = null 
     return msg;
   } catch (e) { logger.warn(`[sorteos] no se pudo enviar el mensaje a ${user && user.username}: ${e.message}`); return null; }
 }
-// Requisitos para anotarse: app instalada (token FCM de la app instalada), notificaciones (algún token), (Comunidad: no existe en esta app),
+// Requisitos para anotarse: app instalada (token FCM de la app instalada), notificaciones (algún token), Comunidad (lo declara el cliente; sólo si el requisito está prendido y hay link, ver `_sorteosCfgApp`),
 // celular VERIFICADO por SMS (#271b), al menos una carga real (de la vida) y la cuenta con 7 días.
 function _sorteoChecksOf(user, communityDeclared, hasDeposit) {
   const toks = Array.isArray(user.fcmTokens) ? user.fcmTokens : [];
@@ -24365,47 +24377,82 @@ function _sorteoChecksOf(user, communityDeclared, hasDeposit) {
 }
 function _sorteoMissing(cfg, checks) { const r = cfg.requirements || {}; return ['app', 'notif', 'telegram', 'phone', 'deposit', 'week'].filter((k) => r[k] && !checks[k]); }
 // APOSTADO por jugador en [start, until] — adaptación a JUGAYGANA. No hay consulta por lote: es `royalty-statistics` (la fuente del netwin
-// de reembolsos y referidos, `totals.ARS.total_bets`), UNA consulta por jugador. Por eso:
-//   · en serie y con pausa (`SORTEO_STATS_PAUSE_MS`), con un tope por pasada compartido entre los sorteos (`budget.left`);
-//   · quien llama ordena por "hace más que no se lee": lo que no entra en esta pasada entra en la próxima (ronda);
-//   · una consulta que falla NO devuelve nada para ese jugador (se queda con lo guardado); tras `SORTEO_STATS_FAIL_STOP` fallas
-//     seguidas se da por caída a JUGAYGANA y no se manda nada más en esta pasada;
+// de reembolsos y referidos, `totals.ARS.total_bets`), UNA consulta por jugador y por tramo, contra el MISMO host y cuenta que mueve la
+// plata. Por eso (#128b):
+//   · en serie y con pausa (`SORTEO_STATS_PAUSE_MS`), con un tope CONSERVADOR de consultas por pasada (`SORTEO_STATS_MAX`, cuenta cada
+//     consulta HTTP) compartido entre TODOS los sorteos: una sola cola global (`_sorteoQueuePick`), primero los ANOTADOS y después el
+//     resto, siempre por "hace más que no se intenta"; lo que no entra en esta pasada entra en la próxima;
+//   · se usa `referralRevenueService.getUserWageredForDateRange` (función aparte, sin logs info y ESTRICTA: una respuesta sin `totals`
+//     es una lectura FALLIDA, no un 0). Además un 0 donde antes se había leído apostado se descarta como lectura fallida;
+//   · una consulta que falla NO devuelve apostado para ese jugador (se queda con lo guardado) y se anota el intento (`statTryAt`,
+//     `statFails`) para que pase al final de la cola; tras `SORTEO_STATS_FAIL_STOP` fallas SEGUIDAS se da por caída a JUGAYGANA y no se
+//     manda nada más en esta pasada. "Sin id de JUGAYGANA" NO cuenta como caída y se reintenta una vez por día (`noJg`);
 //   · períodos de más de `SORTEO_STATS_SEG_DAYS` días van en tramos; un tramo que ya terminó (hace 6 h o más) queda guardado en
-//     `SorteoScore.segs` y no se vuelve a pedir.
-// Devuelve Map(userId → { wagered, segs }) SÓLO de los que respondieron bien.
+//     `SorteoScore.segs` y no se vuelve a pedir (`segMax` = lo más alto leído de cada tramo: nunca se guarda un 0 sobre un valor > 0).
 function _sorteoSegs(start, until) {
   const out = []; const SPAN = SORTEO_STATS_SEG_DAYS * sorteosRules.DAY;
   for (let t0 = start.getTime(); t0 <= until.getTime(); t0 += SPAN) out.push({ k: sorteosRules.artDay(new Date(t0)), from: new Date(t0), nominalEnd: t0 + SPAN - 1000, to: new Date(Math.min(t0 + SPAN - 1000, until.getTime())) });
   return out;
 }
-async function _sorteoWageredOf(u, start, until, cached, now) {
+const _sorteoSegClosed = (sg, until, now) => sg.nominalEnd <= until.getTime() && sg.nominalEnd < now.getTime() - 6 * 3600000;
+const _sorteoSegCached = (sg, cached) => !!(cached && cached[sg.k] != null && Number.isFinite(Number(cached[sg.k])));
+// Cuántas consultas HTTP cuesta leer a un jugador (tramos sin guardar + 1 si hay que buscar su id).
+function _sorteoStatCost(u, start, until, now) { let c = u.jugayganaUserId ? 0 : 1; for (const sg of _sorteoSegs(start, until)) if (!(_sorteoSegClosed(sg, until, now) && _sorteoSegCached(sg, u.segs))) c++; return Math.max(1, c); }
+// Devuelve { ok:true, wagered, segs, segMax } o { ok:false, error, noId? }. `budget` (opcional) cuenta cada consulta que sale.
+async function _sorteoWageredOf(u, start, until, cached, now, budget, prevMax) {
+  const spend = () => { if (budget) { budget.left--; budget.asked++; } };
   let jgId = u.jugayganaUserId || null;
-  if (!jgId) { try { jgId = await resolveJugayganaUserId(u.id, u.username); } catch (_) { jgId = null; } }
-  if (!jgId) return { ok: false, error: 'sin id de JUGAYGANA' };
-  let total = 0; const segs = {};
+  if (!jgId) { spend(); try { jgId = await resolveJugayganaUserId(u.id, u.username); } catch (_) { jgId = null; } }
+  if (!jgId) return { ok: false, noId: true, error: 'sin id de JUGAYGANA' };
+  let total = 0; const segs = {}, segMax = {};
   for (const sg of _sorteoSegs(start, until)) {
-    const closed = sg.nominalEnd <= until.getTime() && sg.nominalEnd < now.getTime() - 6 * 3600000;
-    if (closed && cached && cached[sg.k] != null && Number.isFinite(Number(cached[sg.k]))) { total += Number(cached[sg.k]); segs[sg.k] = Number(cached[sg.k]); continue; }
-    let r = null; try { r = await referralRevenueService.getUserNetwinForDateRange(u.username, jgId, sg.from, sg.to, 'sorteo'); } catch (e) { r = { success: false, error: e && e.message }; }
-    const w = r && r.success ? Number(r.totalBets) : NaN;
+    const closed = _sorteoSegClosed(sg, until, now);
+    if (closed && _sorteoSegCached(sg, cached)) { total += Number(cached[sg.k]); segs[sg.k] = Number(cached[sg.k]); continue; }
+    spend();
+    let r = null; try { r = await referralRevenueService.getUserWageredForDateRange(u.username, jgId, sg.from, sg.to); } catch (e) { r = { success: false, error: e && e.message }; }
+    const w = r && r.success === true ? Number(r.totalBets) : NaN;
     if (!Number.isFinite(w) || w < 0) return { ok: false, error: jugaygana.errToString((r && r.error) || 'sin respuesta') };
-    total += w; if (closed) segs[sg.k] = Math.round(w);
+    const seen = Math.max(0, Number(prevMax && prevMax[sg.k]) || 0);
+    if (w === 0 && seen > 0) return { ok: false, error: 'JUGAYGANA devolvió 0 donde antes había $' + seen + ' apostados: lectura descartada' };
+    total += w; segMax[sg.k] = Math.max(seen, Math.round(w)); if (closed) segs[sg.k] = Math.round(w);
   }
-  return { ok: true, wagered: total, segs };
+  return { ok: true, wagered: total, segs, segMax };
 }
-function _sorteoBudgetNew() { return { left: SORTEO_STATS_MAX, asked: 0, ok: 0, fail: 0, row: 0, down: false, lastError: null }; }
-async function _sorteoStats(users, start, until, now, budget, owner) {
-  const out = new Map();
-  for (const u of users) {
+function _sorteoBudgetNew() { return { left: SORTEO_STATS_MAX, asked: 0, ok: 0, fail: 0, noId: 0, row: 0, down: false, lastError: null }; }
+// Cola GLOBAL de una pasada (todos los sorteos y períodos juntos): primero los ANOTADOS, después el resto, cada grupo por "hace más
+// que no se intenta" (`touch`). Para que el resto nunca se quede sin leer, se le reserva `SORTEO_STATS_REST_SHARE` del tope.
+function _sorteoQueuePick(items, max) {
+  const byTouch = (a, b) => (a.touch - b.touch) || (a.cost - b.cost);
+  const J = items.filter((x) => x.joined).sort(byTouch), R = items.filter((x) => !x.joined).sort(byTouch);
+  const take = (list, cap) => { const out = []; let c = 0; for (const x of list) { if (c + x.cost > cap) break; c += x.cost; out.push(x); } return { out, c }; };
+  const costR = R.reduce((a, x) => a + x.cost, 0); const reserve = Math.min(costR, Math.floor(max * SORTEO_STATS_REST_SHARE));
+  const j = take(J, Math.max(0, max - reserve)); const r = take(R, Math.max(0, max - j.c));
+  return j.out.concat(r.out);
+}
+// Lee lo apostado de la cola, en serie. Devuelve Map(qk → resultado de `_sorteoWageredOf`) de TODOS los intentados (bien o mal).
+async function _sorteoStats(queue, now, budget, owner, onProgress) {
+  const out = new Map(); let n = 0;
+  for (const u of queue) {
     if (budget.down || budget.left <= 0) break;
-    budget.left--; budget.asked++;
-    const r = await _sorteoWageredOf(u, start, until, u.segs, now);
-    if (r.ok) { budget.ok++; budget.row = 0; out.set(u.id, { wagered: r.wagered, segs: r.segs }); }
+    const r = await _sorteoWageredOf(u, u.start, u.until, u.segs, now, budget, u.segMax);
+    out.set(u.qk || u.id, r);
+    if (r.ok) { budget.ok++; budget.row = 0; }
+    else if (r.noId) { budget.noId++; } // sin id: no es "JUGAYGANA caída"
     else { budget.fail++; budget.row++; budget.lastError = r.error; if (budget.row >= SORTEO_STATS_FAIL_STOP) { budget.down = true; logger.warn('[sorteos] JUGAYGANA no responde lo apostado (' + budget.row + ' fallas seguidas: ' + r.error + '): no se consulta más en esta pasada; los puntajes guardados no se tocan'); } }
-    if (budget.asked % 50 === 0) await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS);
+    if (++n % 25 === 0) { await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS); if (onProgress) { try { await onProgress(n); } catch (_) {} } }
     await new Promise((res) => setTimeout(res, SORTEO_STATS_PAUSE_MS));
   }
   return out;
+}
+// Lectura FINAL de un período cerrado: cubre hasta el fin del período Y se tomó al menos `SORTEO_FINAL_AFTER_H` horas después del cierre
+// (lo jugado puede tardar horas en figurar en royalty-statistics).
+function _sorteoIsFinal(o, p) { if (!o || !o.statUntil || !o.statAt || p.status !== 'closed') return false; return new Date(o.statUntil).getTime() >= p.end.getTime() && new Date(o.statAt).getTime() >= p.end.getTime() + SORTEO_FINAL_AFTER_H * 3600000; }
+// ANOTADOS (hasta el cierre) con puntaje y SIN la lectura final de lo apostado (no cuentan los que no tienen id de JUGAYGANA).
+async function _sorteoPendingFinal(key, p) {
+  if (p.status !== 'closed') return 0;
+  const ids = (await SorteoEntry.find({ key, joinedAt: { $lte: p.end } }).select('userId').lean()).map((e) => e.userId); if (!ids.length) return 0;
+  const rows = await SorteoScore.find({ key, periodKey: p.periodKey, userId: { $in: ids } }).select('userId deposits statAt statUntil noJg').lean();
+  return rows.filter((o) => (Number(o.deposits) || 0) >= 1 && !o.noJg && !_sorteoIsFinal(o, p)).length;
 }
 // Emisión de TICKETS: números correlativos del sorteo (contador atómico) + `seq` = n° de ticket DEL CLIENTE en el período (índice único
 // key+periodKey+userId+seq). Lo ya emitido se CUENTA en SorteoTicket (no en el puntaje), así que un corte a mitad de camino o una
@@ -24460,18 +24507,22 @@ async function _sorteoFrozenGet(fk) {
   return out.length === Number(h.count) ? out : null;
 }
 // Multicuenta por BANCO: clientes cuyo titular de transferencias también cargó a OTRA cuenta. Identidad = CUIT de origen (hgcash lo
-// informa) o, sin CUIT, el nombre normalizado (`fromKey` de Finpro / `_bankFromKey(fromName)`). No cuentan nuestros propios titulares.
+// informa) o, sin CUIT, el nombre normalizado (`fromKey` de Finpro / `_bankFromKey(fromName)`). No cuentan NUESTROS titulares (#128b):
+// el de `Config['cbu']`, los de las cuentas hgcash / Finpro, `hgcash.accountName` y una lista manual opcional `Config['ourHolders']`
+// (array de nombres); se comparan tolerante (`_nameMatch`: igual o uno contiene al otro, ≥5 letras). Ante la duda NO se excluye.
 async function _sorteoOurHolders() {
-  const names = [];
+  const names = []; const cuits = new Set();
   try { const cbu = (await getConfig('cbu', null)) || {}; if (cbu.titular) names.push(cbu.titular); } catch (_) {}
   try { for (const a of (_hgAccounts || [])) { if (a.titular) names.push(a.titular); if (a.accountName) names.push(a.accountName); } } catch (_) {}
-  try { for (const a of (_fpAccounts || [])) { const h = _fpHolderOf(a); if (h) names.push(h); } } catch (_) {}
-  return names;
+  try { for (const a of (_fpAccounts || [])) { const h = _fpHolderOf(a); if (h) names.push(h); try { const c = String(_fpCuitOf(a) || '').replace(/\D/g, ''); if (c.length === 11) cuits.add(c); } catch (_) {} } } catch (_) {}
+  try { const hg = await getHgcashConfig(); if (hg && hg.accountName) names.push(hg.accountName); } catch (_) {}
+  try { const extra = await getConfig('ourHolders', null); if (Array.isArray(extra)) for (const n of extra) if (typeof n === 'string' && n.trim()) names.push(n.trim()); } catch (_) {}
+  return { names: [...new Set(names.map((n) => String(n || '').trim()).filter(Boolean))], cuits };
 }
 function _sorteoBankIds(m, ours) {
   const nk = m.fromKey || _bankFromKey(m.fromName);
-  if (nk && ours.some((o) => _nameMatch(nk, o))) return []; // titular nuestro: no identifica a nadie
-  const cuit = String(m.fromCUIT || '').replace(/\D/g, ''); if (cuit.length === 11) return ['c:' + cuit];
+  if ([m.fromName, m.fromKey].some((nm) => nm && ours.names.some((o) => _nameMatch(nm, o)))) return []; // titular nuestro: no identifica a nadie
+  const cuit = String(m.fromCUIT || '').replace(/\D/g, ''); if (cuit.length === 11) return ours.cuits.has(cuit) ? [] : ['c:' + cuit];
   return nk ? ['n:' + nk] : [];
 }
 async function _sorteoBankMulti(ids) {
@@ -24479,7 +24530,7 @@ async function _sorteoBankMulti(ids) {
   const ours = await _sorteoOurHolders(); const st = { $in: SORTEO_BANK_STATES };
   const mine = await BankMovement.find({ matchedUserId: { $in: ids }, matchStatus: st }).select('matchedUserId fromCUIT fromKey fromName').lean();
   const cuits = new Set(), keys = new Set(), names = new Set();
-  for (const m of mine) for (const k of _sorteoBankIds(m, ours)) { if (k[0] === 'c') cuits.add(m.fromCUIT); else { keys.add(k.slice(2)); if (m.fromName) names.add(m.fromName); } }
+  for (const m of mine) for (const k of _sorteoBankIds(m, ours)) { if (k[0] === 'c') { const dg = k.slice(2); cuits.add(dg); cuits.add(dg.slice(0, 2) + '-' + dg.slice(2, 10) + '-' + dg.slice(10)); cuits.add(m.fromCUIT); } else { keys.add(k.slice(2)); if (m.fromName) names.add(m.fromName); } }
   if (!cuits.size && !keys.size) return new Set();
   const or = []; if (cuits.size) or.push({ fromCUIT: { $in: [...cuits] } }); if (keys.size) or.push({ fromKey: { $in: [...keys] } }); if (names.size) or.push({ fromName: { $in: [...names] } });
   const rows = await BankMovement.find({ $or: or, matchStatus: st, matchedUserId: { $nin: [null, ''] } }).select('matchedUserId fromCUIT fromKey fromName').lean();
@@ -24559,7 +24610,7 @@ async function _sorteoDrawCommit(cfg, key, p, kind, date, by) {
   await _sorteoFrozenSave(frozenKey, el.list);
   // #271c: monto del quincenal, premio y hora de revelado quedan FIJOS en el acta al publicar la huella (cambiar la config después no los toca).
   const d = { kind, key, periodKey: p.periodKey, date: date || null, committedAt: now.toISOString(), by: by || 'automático', seed, seedHash, total: el.total, count: el.list.length, eligHash: sorteosRules.listHash(el.list), frozenKey, joinedBy: new Date(joinedBy).toISOString(),
-    excluded: el.excluded, excludedCount: el.excludedCount, amount: kind === 'mid' ? Number((s.midDraws || {}).amount) || 0 : null, prize: kind === 'main' ? (((s.prizes || [])[0] || {}).name || '') : null, revealAt: kind === 'main' ? new Date(p.revealAt).toISOString() : null,
+    excluded: el.excluded, excludedCount: el.excludedCount, amount: kind === 'mid' ? Number((s.midDraws || {}).amount) || 0 : null, prize: kind === 'main' ? (((s.prizes || [])[0] || {}).name || '') : null, revealAt: kind === 'main' ? new Date(Math.max(new Date(p.revealAt).getTime(), now.getTime() + sorteosRules.MIN_GAP_H * 3600000)).toISOString() : null, // #128b: nunca antes de la huella REAL + 12 h (una huella tardía corre la fecha)
     revealedAt: null, winner: null, method: 'lista[sha256(semilla|sorteo) mod cantidad], v3' };
   if (kind === 'main') d.rankTop = await _sorteoRankTop(key, p.periodKey, joinedBy);
   await _sorteoDrawSaveIf(dk, d, { ['value.' + dk + '.seedHash']: { $exists: false } });
@@ -24602,7 +24653,7 @@ async function _sorteoDrawReveal(cfg, key, p, kind, date, by) {
 // empezar el día y semilla desde las 20 h. Las mismas reglas que el panel (commitBlock / revealBlock).
 async function _sorteoDrawsAuto(cfg, key, p, now, opts) {
   const s = cfg[key];
-  // `holdMain` (adaptación JUGAYGANA): todavía faltan lecturas FINALES de lo apostado ⇒ la huella del 1° premio espera (hasta 3 días).
+  // `holdMain` (adaptación JUGAYGANA): faltan lecturas FINALES de lo apostado de ANOTADOS ⇒ la huella del 1° premio espera (como mucho hasta `FINAL_WAIT_H` h después del cierre; lo decide `_sorteoScoreOne`).
   if (p.status === 'closed' && !(opts && opts.holdMain) && !sorteosRules.commitBlock(s, p, 'main', null, now)) {
     const d = await _sorteoDrawCommit(cfg, key, p, 'main', null, 'automático');
     if (!d.revealedAt && !sorteosRules.revealBlock(d, p, 'main', null, now)) await _sorteoDrawReveal(cfg, key, p, 'main', null, 'automático');
@@ -24620,76 +24671,111 @@ function _sorteoDrawPublic(d, userId) {
     winner: d.revealedAt && d.winner ? { n: d.winner.n, name: d.winner.userId === userId ? d.winner.username : sorteosRules.mask(d.winner.username), me: d.winner.userId === userId } : null, note: d.note || null };
 }
 function _sorteoRankPublic(d, userId, period) { if (!d || !d.revealedAt || !Array.isArray(d.rank) || !d.rank.length) return null; return d.rank.map((w) => ({ pos: w.pos, name: w.userId === userId ? w.username : sorteosRules.mask(w.username), points: w.points, me: w.userId === userId, period: period || null })); }
-async function _sorteoTickOne(cfg, key, now, p, owner, budget) {
-  const s = cfg[key];
-  if (p.status === 'soon') return { skipped: 'todavía no empezó', period: p.periodKey };
+// PASO 1 de un sorteo/período (#128b): lecturas LOCALES y a quiénes habría que pedirles lo apostado. No llama a JUGAYGANA.
+// Devuelve { done: resultado } (nada más que hacer) o el contexto para la cola global y para puntuar (`_sorteoScoreOne`).
+const _sorteoNameKey = (n) => String(n || '').trim().toLowerCase();
+async function _sorteoPrep(cfg, key, now, p, slot) {
+  if (p.status === 'soon') return { done: { skipped: 'todavía no empezó', period: p.periodKey } };
   // Publicada la HUELLA del 1° premio el período queda cerrado del todo: ni tickets ni puntos nuevos (sólo sorteos automáticos).
   if (p.status === 'closed') {
     const main = await _sorteoDrawGet(sorteosRules.drawKey(key, p.periodKey, 'main', null));
-    if ((main && main.seedHash) || now - p.end > 3 * sorteosRules.DAY) { await _sorteoDrawsAuto(cfg, key, p, now).catch((e) => logger.warn('[sorteos] sorteo auto ' + key + ': ' + e.message)); return { skipped: 'cerrado', period: p.periodKey }; }
+    if ((main && main.seedHash) || now - p.end > 3 * sorteosRules.DAY) { await _sorteoDrawsAuto(cfg, key, p, now).catch((e) => logger.warn('[sorteos] sorteo auto ' + key + ': ' + e.message)); return { done: { skipped: 'cerrado', period: p.periodKey } }; }
   }
-  const t0 = Date.now(); const until = new Date(Math.min(now.getTime(), p.end.getTime())); const today = sorteosRules.artDay(until);
+  const t0 = Date.now(); const until = new Date(Math.min(now.getTime(), p.end.getTime()));
   const range = { timestamp: { $gte: p.start, $lte: until } };
   const [deps, dayAgg, entries, prevScores, tkAgg, giftAgg] = await Promise.all([
     Transaction.aggregate([{ $match: Object.assign({}, SORTEO_REAL_DEP, range) }, { $group: { _id: '$userId', n: { $sum: 1 }, total: { $sum: '$amount' }, first: { $min: '$timestamp' }, username: { $first: '$username' } } }]),
     Transaction.aggregate([{ $match: Object.assign({}, SORTEO_REAL_DEP, range) }, { $group: { _id: { u: '$userId', d: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp', timezone: '-03:00' } } }, total: { $sum: '$amount' } } }]),
-    SorteoEntry.find({ key, joinedAt: { $lte: until } }).select('userId').lean(), // #271b: anotado = antes del cierre (después no cuenta para ese período)
-    SorteoScore.find({ key, periodKey: p.periodKey }).select('userId cum segs statAt statUntil').lean(),
+    SorteoEntry.find({ key, joinedAt: { $lte: until } }).select('userId').lean(), // sólo para el ORDEN de la cola (los anotados se vuelven a leer al puntuar)
+    SorteoScore.find({ key, periodKey: p.periodKey }).select('userId cum segs segMax statAt statTryAt statFails statUntil noJg').lean(),
     SorteoTicket.aggregate([{ $match: { key, periodKey: p.periodKey } }, { $group: { _id: { u: '$userId', r: '$reason' }, n: { $sum: 1 } } }]),
-    Transaction.aggregate([{ $match: Object.assign({}, SORTEO_GIFT_MATCH, range) }, { $group: { _id: '$userId', total: { $sum: '$amount' } } }]) // regalos/bonos del período (locales)
+    // regalos/bonos del período (locales). #128b: los reembolsos y el bono manual se guardan SIN userId (sólo username) ⇒ se agrupa
+    // por los dos y se suma lo que venga por id + lo que venga sólo por nombre. (Todas las cargas reales sí llevan userId.)
+    Transaction.aggregate([{ $match: Object.assign({}, SORTEO_GIFT_MATCH, range) }, { $group: { _id: { u: { $ifNull: ['$userId', null] }, n: '$username' }, total: { $sum: '$amount' } } }])
   ]);
   const cands = deps.filter((d) => d._id && d.username);
-  if (!cands.length) { await _sorteoDrawsAuto(cfg, key, p, now).catch(() => {}); return { candidates: 0, scored: 0, ms: Date.now() - t0, period: p.periodKey }; }
-  const prev = new Map(prevScores.map((x) => [x.userId, x])); const gifts = new Map(giftAgg.map((x) => [x._id, Number(x.total) || 0]));
-  // A quién se le pide lo apostado en ESTA pasada: no a quien ya tiene la lectura final del período cerrado ni a quien se leyó hace
-  // menos de 45 min; primero los que hace más que no se leen (los nuevos primero). Tope: lo que quede del presupuesto de la pasada.
-  const isFinal = (o) => !!(o && o.statUntil && p.status === 'closed' && new Date(o.statUntil).getTime() >= p.end.getTime());
-  const statMs = (id) => { const o = prev.get(id); return o && o.statAt ? new Date(o.statAt).getTime() : 0; };
-  const need = cands.filter((d) => !isFinal(prev.get(d._id)) && now.getTime() - statMs(d._id) > 45 * 60000).sort((a, b) => statMs(a._id) - statMs(b._id)).slice(0, Math.max(0, budget.left));
-  const jg = new Map(); for (let j = 0; j < need.length; j += 1000) for (const u of await User.find({ id: { $in: need.slice(j, j + 1000).map((d) => d._id) } }).select('id jugayganaUserId').lean()) jg.set(u.id, u.jugayganaUserId || null);
-  const b0 = { asked: budget.asked, ok: budget.ok, fail: budget.fail };
-  const stats = await _sorteoStats(need.map((d) => ({ id: d._id, username: d.username, jugayganaUserId: jg.get(d._id) || null, segs: (prev.get(d._id) || {}).segs || null })), p.start, until, now, budget, owner);
-  await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS);
+  if (!cands.length) { await _sorteoDrawsAuto(cfg, key, p, now).catch(() => {}); return { done: { candidates: 0, scored: 0, ms: Date.now() - t0, period: p.periodKey } }; }
+  const giftById = new Map(), giftByName = new Map();
+  for (const x of giftAgg) { const g = x && x._id; const amt = Number(x && x.total) || 0; if (!g || !amt) continue; if (g.u) giftById.set(g.u, (giftById.get(g.u) || 0) + amt); else { const nk = _sorteoNameKey(g.n); if (nk) giftByName.set(nk, (giftByName.get(nk) || 0) + amt); } }
+  const giftsOf = (d) => (giftById.get(d._id) || 0) + (giftByName.get(_sorteoNameKey(d.username)) || 0);
+  const prev = new Map(prevScores.map((x) => [x.userId, x])); const joinedQ = new Set(entries.map((e) => e.userId));
+  // A quién se le pediría lo apostado: no a quien ya tiene la lectura FINAL del período cerrado, ni a quien se intentó hace menos de
+  // 45 min, ni (por un día) a quien no tiene id de JUGAYGANA, ni (por 6 h) a quien ya falló 3 veces seguidas. Con el período recién
+  // cerrado no se lee nada hasta `SORTEO_FINAL_AFTER_H` (esa lectura todavía no podría ser la final).
+  const ms = (v) => (v ? new Date(v).getTime() : 0); const touchOf = (o) => Math.max(ms(o && o.statAt), ms(o && o.statTryAt)); const nowMs = now.getTime();
+  const tooEarly = p.status === 'closed' && nowMs < p.end.getTime() + SORTEO_FINAL_AFTER_H * 3600000;
+  const want = tooEarly ? [] : cands.filter((d) => {
+    const o = prev.get(d._id); if (!o) return true; if (_sorteoIsFinal(o, p)) return false;
+    if (nowMs - touchOf(o) <= 45 * 60000) return false;
+    if (o.noJg && nowMs - ms(o.statTryAt) < SORTEO_NOID_RETRY_MS) return false;
+    if ((Number(o.statFails) || 0) >= 3 && nowMs - ms(o.statTryAt) < SORTEO_FAIL_BACKOFF_MS) return false;
+    return true;
+  });
+  const jg = new Map(); for (let j = 0; j < want.length; j += 1000) for (const u of await User.find({ id: { $in: want.slice(j, j + 1000).map((d) => d._id) } }).select('id jugayganaUserId').lean()) jg.set(u.id, u.jugayganaUserId || null);
+  const need = want.map((d) => { const o = prev.get(d._id) || {}; const u = { qk: slot + '|' + d._id, id: d._id, username: d.username, jugayganaUserId: jg.get(d._id) || null, segs: o.segs || null, segMax: o.segMax || null, start: p.start, until, joined: joinedQ.has(d._id), touch: touchOf(o) }; u.cost = _sorteoStatCost(u, p.start, until, now); return u; });
+  return { key, p, slot, t0, until, cands, prev, dayAgg, tkAgg, giftsOf, need };
+}
+// PASO 3: puntúa un sorteo/período con las lecturas de la cola (`results`: Map qk → resultado; sin entrada = no se intentó).
+async function _sorteoScoreOne(cfg, now, pr, results, owner) {
+  const { key, p, slot, until, cands, prev, dayAgg, tkAgg, giftsOf } = pr; const s = cfg[key]; const today = sorteosRules.artDay(until);
+  // #128b: los ANOTADOS se leen acá, DESPUÉS de las consultas a JUGAYGANA (que pueden tardar minutos): quien se anotó mientras tanto
+  // no queda pisado como "no anotado". Período cerrado: anotado = antes del cierre (#271b).
+  const entries = await SorteoEntry.find({ key, joinedAt: { $lte: p.status === 'closed' ? p.end : new Date() } }).select('userId').lean();
   const depDays = new Map(); for (const x of dayAgg) { const u = x._id && x._id.u; if (!u) continue; if (!depDays.has(u)) depDays.set(u, {}); depDays.get(u)[x._id.d] = (depDays.get(u)[x._id.d] || 0) + (Number(x.total) || 0); }
   const have = new Map(); for (const x of tkAgg) { const u = x._id && x._id.u; if (!u) continue; if (!have.has(u)) have.set(u, { juego: 0, dia: 0, hito: 0 }); have.get(u)[x._id.r] = (have.get(u)[x._id.r] || 0) + (Number(x.n) || 0); }
   const joined = new Set(entries.map((e) => e.userId));
   const weeksElapsed = Math.max(1, Math.ceil((until - p.start) / (7 * sorteosRules.DAY)));
-  const ops = []; let issued = 0, i = 0, pendingFinal = 0;
+  const canBeFinal = p.status === 'closed' && until.getTime() >= p.end.getTime() && now.getTime() >= p.end.getTime() + SORTEO_FINAL_AFTER_H * 3600000;
+  const ops = []; let issued = 0, i = 0, pendingFinal = 0; const sx = { asked: 0, ok: 0, fail: 0, noId: 0, sinLeer: 0, enCola: pr.need.length };
   for (const d of cands) {
     if (++i % 200 === 0) await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS);
-    const st = stats.get(d._id) || null; const old = prev.get(d._id) || {};
-    if (p.status === 'closed' && !st && !isFinal(old)) pendingFinal++;
+    const r = results.get(slot + '|' + d._id) || null; const st = r && r.ok ? r : null; const old = prev.get(d._id) || {};
+    if (r) { sx.asked++; if (r.ok) sx.ok++; else if (r.noId) sx.noId++; else sx.fail++; }
+    if (!st && !old.statAt) sx.sinLeer++;
+    const isJ = joined.has(d._id); const noJg = r ? !!r.noId : !!old.noJg;
+    // la huella del 1° premio sólo espera a los ANOTADOS que se pueden leer (con id) y todavía no tienen la lectura final
+    if (p.status === 'closed' && isJ && !noJg && !(st && canBeFinal) && !_sorteoIsFinal(old, p)) pendingFinal++;
     // apuesta POR DÍA: diferencia entre los acumulados de JUGAYGANA guardados cada día. Sin lectura nueva (no entró en la pasada o
     // JUGAYGANA falló) el acumulado guardado NO se toca: los puntos de juego quedan como estaban y los de cargas se recalculan igual.
     const cum = Object.assign({}, (old.cum && typeof old.cum === 'object') ? old.cum : {}); if (st) cum[today] = Math.max(Number(cum[today]) || 0, Math.round(Number(st.wagered) || 0));
     const days = {}; let last = 0;
     for (const k2 of Object.keys(cum).sort()) { const v = Math.max(0, Number(cum[k2]) || 0); days[k2] = { wag: Math.max(0, v - last), dep: 0 }; last = Math.max(last, v); }
     const dd = depDays.get(d._id) || {}; for (const k2 of Object.keys(dd)) { days[k2] = days[k2] || { wag: 0, dep: 0 }; days[k2].dep = dd[k2]; }
-    const pts = sorteosRules.computePoints(s, { days, depositTotal: d.total, bonusGranted: gifts.get(d._id) || 0, deposits: d.n, missionWeeks: 0, weeksElapsed });
+    const pts = sorteosRules.computePoints(s, { days, depositTotal: d.total, bonusGranted: giftsOf(d), deposits: d.n, missionWeeks: 0, weeksElapsed });
     // tickets: nunca bajan; se emite la diferencia contra lo que DE VERDAD está emitido (SorteoTicket)
     const h = have.get(d._id) || { juego: 0, dia: 0, hito: 0 }; const hadTotal = h.juego + h.dia + h.hito;
-    const reasons = []; for (const [cat, r] of [['play', 'juego'], ['days', 'dia'], ['milestones', 'hito']]) { const delta = Math.max(0, pts.tickets[cat] - h[r]); for (let j = 0; j < delta; j++) reasons.push(r); }
+    const reasons = []; for (const [cat, rz] of [['play', 'juego'], ['days', 'dia'], ['milestones', 'hito']]) { const delta = Math.max(0, pts.tickets[cat] - h[rz]); for (let j = 0; j < delta; j++) reasons.push(rz); }
     const tk = { juego: h.juego, dia: h.dia, hito: h.hito };
     if (reasons.length) {
-      try { await _sorteoIssueTickets(key, p.periodKey, d._id, d.username, reasons, now, hadTotal + 1); issued += reasons.length; for (const r of reasons) tk[r]++; }
+      try { await _sorteoIssueTickets(key, p.periodKey, d._id, d.username, reasons, now, hadTotal + 1); issued += reasons.length; for (const rz of reasons) tk[rz]++; }
       catch (e) { logger.warn('[sorteos] tickets ' + d.username + ': ' + e.message + ' (la próxima pasada sigue desde lo guardado)'); }
     }
-    const isJ = joined.has(d._id);
-    const stSet = st ? { statAt: now, statUntil: until, segs: Object.assign({}, (old.segs && typeof old.segs === 'object') ? old.segs : {}, st.segs || {}) } : {};
-    ops.push({ updateOne: { filter: { key, periodKey: p.periodKey, userId: d._id }, update: { $set: Object.assign(stSet, { username: d.username, points: pts.points, basePts: pts.basePts, dayPts: pts.dayPts, weekPts: pts.weekPts, missionPts: pts.missionPts, realShare: pts.realShare,
+    const mix = (a, b) => Object.assign({}, (a && typeof a === 'object') ? a : {}, b || {});
+    let stSet = {};
+    if (st) stSet = { statAt: now, statTryAt: now, statUntil: until, statFails: 0, noJg: false, segs: mix(old.segs, st.segs), segMax: mix(old.segMax, st.segMax) };
+    else if (r) stSet = { statTryAt: now, noJg: !!r.noId, statFails: r.noId ? (Number(old.statFails) || 0) : (Number(old.statFails) || 0) + 1 }; // intento fallido: pasa al final de la cola
+    const set = Object.assign(stSet, { username: d.username, points: pts.points, basePts: pts.basePts, dayPts: pts.dayPts, weekPts: pts.weekPts, missionPts: pts.missionPts, realShare: pts.realShare,
       wagered: pts.wagered, wageredCounted: pts.wageredCounted, deposits: d.n, depositTotal: Math.round(d.total), depositDays: pts.depositDays, activeWeeks: pts.activeWeeks, streakWeeks: pts.streakWeeks, missionWeeks: 0,
-      joined: isJ, eligible: isJ && d.n >= 1, firstDepositAt: d.first, cum, tickets: tk.juego + tk.dia + tk.hito, ticketsPlay: tk.juego, ticketsDays: tk.dia, ticketsMilestones: tk.hito, updatedAt: now }) }, upsert: true } });
+      firstDepositAt: d.first, cum, tickets: tk.juego + tk.dia + tk.hito, ticketsPlay: tk.juego, ticketsDays: tk.dia, ticketsMilestones: tk.hito, updatedAt: now });
+    const upd = { $set: set };
+    // `joined`: en un período EN CURSO sólo se escribe cuando es verdadero (la ruta de anotarse lo marca al instante y nadie se
+    // des-anota: así una pasada nunca lo pisa con un "no"); en uno CERRADO manda la lista hasta el cierre.
+    if (isJ || p.status === 'closed') { set.joined = isJ; set.eligible = isJ && d.n >= 1; } else upd.$setOnInsert = { joined: false, eligible: false };
+    ops.push({ updateOne: { filter: { key, periodKey: p.periodKey, userId: d._id }, update: upd, upsert: true } });
   }
   for (let j = 0; j < ops.length; j += 500) await SorteoScore.bulkWrite(ops.slice(j, j + 500), { ordered: false });
-  await _sorteoDrawsAuto(cfg, key, p, now, { holdMain: pendingFinal > 0 }).catch((e) => logger.warn('[sorteos] sorteo auto ' + key + ': ' + e.message));
-  const sx = { asked: budget.asked - b0.asked, ok: budget.ok - b0.ok, fail: budget.fail - b0.fail, sinLeer: cands.filter((d) => !statMs(d._id) && !stats.has(d._id)).length };
-  const out = { candidates: cands.length, scored: ops.length, tickets: issued, ms: Date.now() - t0, period: p.periodKey, status: p.status, stats: sx };
-  if (pendingFinal) out.pendingFinal = pendingFinal; // período cerrado: jugadores sin la lectura final de lo apostado (la huella del 1° premio espera)
-  if (sx.asked && !sx.ok) out.warn = 'JUGAYGANA no respondió lo apostado de ningún jugador (' + (budget.lastError || 'sin detalle') + '): se dejaron los puntajes guardados';
+  // La huella automática del 1° premio espera las lecturas finales de los anotados, como mucho `FINAL_WAIT_H` horas desde el cierre.
+  const waitUntil = p.end.getTime() + sorteosRules.FINAL_WAIT_H * 3600000; const holdMain = pendingFinal > 0 && now.getTime() < waitUntil;
+  await _sorteoDrawsAuto(cfg, key, p, now, { holdMain }).catch((e) => logger.warn('[sorteos] sorteo auto ' + key + ': ' + e.message));
+  const out = { candidates: cands.length, scored: ops.length, tickets: issued, ms: Date.now() - pr.t0, period: p.periodKey, status: p.status, stats: sx };
+  if (pendingFinal) { out.pendingFinal = pendingFinal; out.holdMain = holdMain; out.waitUntil = new Date(waitUntil).toISOString(); } // anotados sin la lectura final (la huella espera hasta waitUntil)
+  if (sx.asked && !sx.ok && sx.fail) out.warn = 'JUGAYGANA no respondió lo apostado de ningún jugador de este sorteo: se dejaron los puntajes guardados';
   return out;
 }
-// Motor (cada hora). #271b: también el MES QUE CERRÓ del mensual (se puntúa hasta su fin, huella a +6 h, semilla a +48 h de la publicación),
+// Motor (cada hora). #271b: también el MES QUE CERRÓ del mensual (se puntúa hasta su fin; huella y semilla según las reglas),
 // respeta el interruptor de adentro SIEMPRE (también desde "Recalcular") y el lock tiene dueño y se renueva mientras corre.
+// #128b: tres pasos — 1) preparar cada sorteo/período (local), 2) UNA cola global de lecturas a JUGAYGANA con el tope de la pasada
+// (ningún sorteo se queda sin leer porque otro tenga más jugadores), 3) puntuar cada uno con lo que se leyó.
 async function _sorteoTick(opts) {
   if (_sorteoRunning) return { busy: true };
   if (!(await _sorteosOn())) return { off: true }; // función apagada ⇒ ni tickets, ni puntos, ni sorteos automáticos
@@ -24699,6 +24785,7 @@ async function _sorteoTick(opts) {
   try {
     const cfg = await _sorteosCfg(); const now = new Date(); _sorteoDiag.lastTickAt = now;
     if (!cfg.enabled) return { disabled: true };
+    const preps = []; const keyOk = new Map();
     for (const key of SORTEO_KEYS) {
       const s = cfg[key]; if (!s.enabled) { _sorteoDiag.runs[key] = { at: now, skipped: 'apagado' }; continue; }
       if (s.comingSoon) { _sorteoDiag.runs[key] = { at: now, skipped: 'PRÓXIMAMENTE (ni tickets ni sorteos)' }; continue; } // #271c
@@ -24708,21 +24795,46 @@ async function _sorteoTick(opts) {
         // #271d: estuvo apagado (o sin correr) un período ENTERO ⇒ se reinicia la activación: lo que cerró mientras tanto no se sortea solo.
         if (a.lastOk && [prevP, cur].some((p) => p && p.status === 'closed' && a.lastOk < p.start)) { act = await _sorteoReactivate(key, now, 'automático: sin correr desde ' + a.lastOk.toISOString()); logger.warn(`[sorteos] ${key}: activación reiniciada (sin correr desde ${a.lastOk.toISOString()})`); }
       } catch (e) { _sorteoDiag.runs[key] = { at: now, error: 'activación: ' + e.message }; _sorteoDiag.lastError = key + ': ' + e.message; continue; }
-      let keyOk = true;
+      keyOk.set(key, true);
       for (const [label, p] of [[key + ':prev', prevP], [key, cur]]) {
         if (!p) continue;
         if (p.end < act) { _sorteoDiag.runs[label] = { at: now, skipped: 'cerró antes de activar los sorteos', period: p.periodKey }; continue; } // #271c
-        try { _sorteoDiag.runs[label] = Object.assign({ at: now }, await _sorteoTickOne(cfg, key, now, p, owner, budget)); }
-        catch (e) { keyOk = false; _sorteoDiag.runs[label] = { at: now, error: e.message, period: p.periodKey }; _sorteoDiag.lastError = label + ': ' + e.message; logger.warn('[sorteos] ' + label + ': ' + e.message); }
+        try { const pr = await _sorteoPrep(cfg, key, now, p, label); if (pr.done) _sorteoDiag.runs[label] = Object.assign({ at: now }, pr.done); else preps.push(pr); }
+        catch (e) { keyOk.set(key, false); _sorteoDiag.runs[label] = { at: now, error: e.message, period: p.periodKey }; _sorteoDiag.lastError = label + ': ' + e.message; logger.warn('[sorteos] ' + label + ': ' + e.message); }
       }
-      if (keyOk) await _sorteoMarkOk(key, now);
     }
+    // 2) cola global
+    const pending = preps.reduce((a, pr) => a.concat(pr.need), []); const queue = _sorteoQueuePick(pending, budget.left);
+    const prog = (n) => { _sorteoDiag.running = { since: now, done: n, queue: queue.length, waiting: pending.length }; return _sorteoDiagSave(); };
+    let results = new Map();
+    if (queue.length) { await prog(0); results = await _sorteoStats(queue, now, budget, owner, prog); }
+    await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS);
+    // 3) puntuar
+    for (const pr of preps) {
+      try { _sorteoDiag.runs[pr.slot] = Object.assign({ at: now }, await _sorteoScoreOne(cfg, now, pr, results, owner)); }
+      catch (e) { keyOk.set(pr.key, false); _sorteoDiag.runs[pr.slot] = { at: now, error: e.message, period: pr.p.periodKey }; _sorteoDiag.lastError = pr.slot + ': ' + e.message; logger.warn('[sorteos] ' + pr.slot + ': ' + e.message); }
+    }
+    for (const [key, ok] of keyOk) if (ok) await _sorteoMarkOk(key, now);
     if (!Object.values(_sorteoDiag.runs).some((r) => r && r.error)) _sorteoDiag.lastError = null;
-    _sorteoDiag.stats = { asked: budget.asked, ok: budget.ok, fail: budget.fail, down: budget.down, max: SORTEO_STATS_MAX, lastError: budget.fail ? budget.lastError : null };
+    _sorteoDiag.stats = { asked: budget.asked, ok: budget.ok, fail: budget.fail, noId: budget.noId, down: budget.down, max: SORTEO_STATS_MAX, queued: queue.length, waiting: pending.length, lastError: budget.fail ? budget.lastError : null };
     _sorteoPubCache.clear(); done = true;
     return { ok: true };
   } catch (e) { _sorteoDiag.lastError = e.message; logger.warn('[sorteos] tick: ' + e.message); return { error: e.message }; }
-  finally { _sorteoRunning = false; await _sorteoDiagSave(); if (done) await _sorteoLockRest('tick', owner, t0 + SORTEO_TICK_EVERY_MS); else await _sorteoUnlock('tick', owner); }
+  finally { _sorteoRunning = false; _sorteoDiag.running = null; await _sorteoDiagSave(); if (done) await _sorteoLockRest('tick', owner, t0 + SORTEO_TICK_EVERY_MS); else await _sorteoUnlock('tick', owner); }
+}
+// Diagnóstico para el panel: el de ESTA instancia si está corriendo; si no, el último guardado (puede ser de otra instancia). `running`
+// de un guardado sólo vale mientras el lock del motor sigue tomado (un proceso que murió a mitad no queda "corriendo" para siempre).
+async function _sorteoDiagView() {
+  if (_sorteoRunning) return _sorteoDiag;
+  try {
+    const saved = await getConfig('sorteodiag', null);
+    if (saved && saved.lastTickAt && (!_sorteoDiag.lastTickAt || new Date(saved.lastTickAt).getTime() >= new Date(_sorteoDiag.lastTickAt).getTime())) {
+      const out = Object.assign({}, saved);
+      if (out.running) { const lk = await Config.findOne({ key: _sorteoLockKey('tick') }).lean(); const v = lk && lk.value; if (!(v && Number(v.until) > Date.now() && !v.done)) out.running = null; }
+      return out;
+    }
+  } catch (_) {}
+  return _sorteoDiag;
 }
 // #271d: al prender "Sorteos visibles en la app" corre una pasada enseguida (sin frenar el guardado).
 let _sorteoKickP = null;
@@ -24751,7 +24863,7 @@ app.get('/api/sorteos', authMiddleware, async (req, res) => {
   try {
     res.set('Cache-Control', 'no-store');
     if (!(await _sorteosOn())) return res.json({ enabled: false, off: true, sorteos: [] }); // la app esconde todo
-    const cfg = await _sorteosCfg(); const now = new Date();
+    const { cfg, communityUrl } = await _sorteosCfgApp(); const now = new Date();
     if (!cfg.enabled) return res.json({ enabled: false, sorteos: [] });
     const user = await User.findOne({ id: req.user.userId }).select('id username phone phoneVerified fcmToken fcmTokenContext fcmTokens createdAt').lean();
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
@@ -24788,7 +24900,7 @@ app.get('/api/sorteos', authMiddleware, async (req, res) => {
       const counts = { anotados: sh.anotados, participantes: sh.participantes, extraWinners: 0, extraElegibles: 0 };
       if (s.extra && s.extra.enabled) { counts.extraElegibles = sh.extraElegibles; counts.extraWinners = sorteosRules.extraWinners(s.extra, counts.extraElegibles); }
       out.push({
-        key, title: s.title, emoji: s.emoji, status: p.status, comingSoon: !!s.comingSoon, periodKey: p.periodKey, start: p.start, end: p.end, publishAt: p.publishAt, revealAt: p.revealAt,
+        key, title: s.title, emoji: s.emoji, status: p.status, comingSoon: !!s.comingSoon, periodKey: p.periodKey, start: p.start, end: p.end, publishAt: p.publishAt, revealAt: mainRaw && mainRaw.revealAt ? new Date(mainRaw.revealAt) : p.revealAt, // con la huella publicada manda la fecha del acta
         startsInMs: Math.max(0, p.start - now), endsInMs: Math.max(0, p.end - now), prizes: s.prizes, extra: s.extra && s.extra.enabled ? s.extra : null,
         rules: { pts: s.pts, ptsPer: s.ptsPer, dayCapArs: s.dayCapArs || 0, dayDepositMin: s.dayDepositMin || 0, dayDepositPts: s.dayDepositPts || 0, weekActiveDays: s.weekActiveDays || 0, weekPts: s.weekPts || 0, missionWeekPct: 0, tickets: s.tickets, milestones: s.milestones, text: sorteosRules.rulesText(s) },
         tickets: { total: tTotal, mine: tMine, list: tList.map((t) => ({ n: t.n, reason: t.reason, at: t.at })), chance: tTotal ? tMine / tTotal : 0 },
@@ -24797,13 +24909,13 @@ app.get('/api/sorteos', authMiddleware, async (req, res) => {
         top: rows, winners, draw, extraDraw, terms: sorteosRules.terms(cfg, key, now, brand)
       });
     }
-    res.json({ enabled: true, now: now.toISOString(), requirements: cfg.requirements, brand, sorteos: out });
+    res.json({ enabled: true, now: now.toISOString(), requirements: cfg.requirements, communityUrl, brand, sorteos: out });
   } catch (e) { logger.error('[sorteos] GET: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
 });
 app.post('/api/sorteos/:key/join', authMiddleware, _sorteoGate, async (req, res) => {
   try {
     const key = String(req.params.key || ''); if (!SORTEO_KEYS.includes(key)) return res.status(404).json({ error: 'Sorteo inexistente' });
-    const cfg = await _sorteosCfg(); if (!cfg.enabled || !cfg[key].enabled) return res.status(400).json({ error: 'Este sorteo no está activo.' });
+    const { cfg } = await _sorteosCfgApp(); if (!cfg.enabled || !cfg[key].enabled) return res.status(400).json({ error: 'Este sorteo no está activo.' });
     if (cfg[key].comingSoon) return res.status(400).json({ error: 'Este sorteo está PRÓXIMAMENTE: te avisamos apenas abra la inscripción.' });
     const p = sorteosRules.periodOf(cfg[key], new Date());
     if (p.status === 'closed') return res.status(400).json({ error: 'Este sorteo ya cerró: la inscripción terminó el ' + sorteosRules.fmtDay(p.end) + '.' }); // #271b
@@ -24811,7 +24923,7 @@ app.post('/api/sorteos/:key/join', authMiddleware, _sorteoGate, async (req, res)
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     if (user.isBlocked) return res.status(403).json({ error: 'Tu cuenta no puede participar.' });
     const hasDep = !!(await Transaction.findOne(Object.assign({ userId: user.id }, SORTEO_REAL_DEP)).select('_id').lean());
-    const community = false; // esta app no tiene Comunidad: el requisito `telegram` queda siempre apagado (sorteosRules.normalize)
+    const community = !!(cfg.requirements.telegram && req.body && (req.body.telegram === true || req.body.community === true)); // lo declara el cliente ("Ya me uní")
     const checks = _sorteoChecksOf(user, community, hasDep); const missing = _sorteoMissing(cfg, checks);
     if (missing.length) { const names = { app: 'instalar la app', notif: 'activar las notificaciones', telegram: 'unirte a nuestra Comunidad', phone: 'verificar tu número de celular en el Perfil', deposit: 'hacer al menos una carga', week: 'tener la cuenta hace al menos ' + SORTEO_WEEK_DAYS + ' días (seguridad)' }; return res.status(400).json({ error: 'Te falta: ' + missing.map((m) => names[m]).join(', ') + '.', checks, missing }); }
     const ent = await SorteoEntry.findOneAndUpdate({ userId: user.id, key }, { $setOnInsert: { id: uuidv4(), username: user.username, joinedAt: new Date(), checks, source: 'app' }, $set: { telegramDeclared: community } }, { upsert: true, new: true }).lean();
@@ -24853,7 +24965,10 @@ app.get('/api/admin/sorteos', authMiddleware, adminMiddleware, _sorteoGate, asyn
       const scByUser = new Map((await SorteoScore.find({ key, periodKey: p.periodKey, userId: { $in: entries.map((e) => e.userId) } }).select('userId points deposits depositTotal wagered eligible').lean()).map((x) => [x.userId, x]));
       const [tTotal, tByReason, tLast, t7] = await Promise.all([SorteoTicket.countDocuments({ key, periodKey: p.periodKey }), SorteoTicket.aggregate([{ $match: { key, periodKey: p.periodKey } }, { $group: { _id: '$reason', n: { $sum: 1 } } }]), SorteoTicket.find({ key, periodKey: p.periodKey }).sort({ n: -1 }).limit(60).select('n username reason at').lean(), SorteoTicket.countDocuments({ key, periodKey: p.periodKey, at: { $gte: new Date(now.getTime() - 7 * sorteosRules.DAY) } })]);
       const mids = sorteosRules.midDrawDates(s, p, now).map((md) => Object.assign({}, md, { draw: _sorteoNoSeed(draws[sorteosRules.drawKey(key, p.periodKey, 'mid', md.date)] || null) }));
+      const pendingFinal = []; // #128b: períodos cerrados sin huella del 1° premio → anotados sin la lectura final de lo apostado
+      for (const pp of [prevP, p]) if (pp && pp.status === 'closed' && !((draws[sorteosRules.drawKey(key, pp.periodKey, 'main')] || {}).seedHash)) pendingFinal.push({ periodKey: pp.periodKey, n: await _sorteoPendingFinal(key, pp).catch(() => 0), waitUntil: new Date(pp.end.getTime() + sorteosRules.FINAL_WAIT_H * 3600000) });
       out[key] = {
+        pendingFinal,
         period: { key: p.periodKey, start: p.start, end: p.end, publishAt: p.publishAt, revealAt: p.revealAt, status: p.status, prevKey: prevP ? prevP.periodKey : null },
         tickets: { total: tTotal, last7: t7, byReason: Object.fromEntries(tByReason.map((r) => [r._id, r.n])), last: tLast },
         mainDraw: _sorteoNoSeed(draws[sorteosRules.drawKey(key, p.periodKey, 'main')] || null), prevMainDraw: prevP ? _sorteoNoSeed(draws[sorteosRules.drawKey(key, prevP.periodKey, 'main')] || null) : null, midDraws: mids,
@@ -24863,7 +24978,7 @@ app.get('/api/admin/sorteos', authMiddleware, adminMiddleware, _sorteoGate, asyn
         extra
       };
     }
-    res.json({ config: cfg, diag: _sorteoDiag, now, canEdit: _sorteoIsGeneral(req), activation: await _sorteoActDoc().catch(() => ({})), times: { extraMethod: sorteosRules.EXTRA_METHOD, freezeH: sorteosRules.FREEZE_H, revealH: sorteosRules.REVEAL_H, minGapH: sorteosRules.MIN_GAP_H, midRevealHour: sorteosRules.MID_REVEAL_HOUR }, nudgeLast: await getConfig('sorteonudgelast', null), sorteos: out });
+    res.json({ config: cfg, diag: await _sorteoDiagView(), communityUrl: await _sorteoCommunityUrl(), now, canEdit: _sorteoIsGeneral(req), activation: await _sorteoActDoc().catch(() => ({})), times: { extraMethod: sorteosRules.EXTRA_METHOD, freezeH: sorteosRules.FREEZE_H, finalWaitH: sorteosRules.FINAL_WAIT_H, finalAfterH: SORTEO_FINAL_AFTER_H, revealH: sorteosRules.REVEAL_H, minGapH: sorteosRules.MIN_GAP_H, midRevealHour: sorteosRules.MID_REVEAL_HOUR }, nudgeLast: await getConfig('sorteonudgelast', null), sorteos: out });
   } catch (e) { logger.error('[sorteos] admin GET: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
 });
 app.put('/api/admin/sorteos', authMiddleware, adminMiddleware, _sorteoGate, _sorteoOwnerOnly, async (req, res) => {
@@ -24872,6 +24987,7 @@ app.put('/api/admin/sorteos', authMiddleware, adminMiddleware, _sorteoGate, _sor
     const b = (req.body && req.body.config) || req.body || {};
     const merged = sorteosRules.normalize(Object.assign({}, cur, b, { requirements: Object.assign({}, cur.requirements, b.requirements || {}), nudge: Object.assign({}, cur.nudge, b.nudge || {}), mensual: Object.assign({}, cur.mensual, b.mensual || {}), gran: Object.assign({}, cur.gran, b.gran || {}) }));
     for (const k of SORTEO_KEYS) if (b[k] && b[k].extra) merged[k].extra = Object.assign({}, cur[k].extra, b[k].extra);
+    if (merged.requirements.telegram && !cur.requirements.telegram && !(await _sorteoCommunityUrl())) return res.status(400).json({ error: 'Para pedir "unirse a la Comunidad" primero cargá el link del canal en la sección Comunidad.' }); // #128b
     if (!/^\d{4}-\d{2}$/.test(String(merged.mensual.startMonth || ''))) return res.status(400).json({ error: 'Mes de inicio del mensual: AAAA-MM' });
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(merged.gran.start || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(merged.gran.end || '')) || merged.gran.end < merged.gran.start) return res.status(400).json({ error: 'Fechas del Gran Sorteo: AAAA-MM-DD, fin después del inicio' });
     // #271b: el período del Gran Sorteo ES "inicio_fin": cambiar las fechas con tickets emitidos dejaría huérfanos esos tickets y puntos.
@@ -24905,13 +25021,18 @@ app.post('/api/admin/sorteos/prize-image', authMiddleware, adminMiddleware, _sor
     res.json({ success: true, url: '/api/sorteos/img/' + id });
   } catch (e) { logger.error('[sorteos] prize-image: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
 });
+// #128b: "Recalcular" arranca la pasada EN SEGUNDO PLANO y responde enseguida (leer lo apostado de JUGAYGANA jugador por jugador puede
+// tardar varios minutos: el pedido HTTP se cortaba). El panel sigue el avance leyendo `diag.running` de `GET /api/admin/sorteos`.
 app.post('/api/admin/sorteos/recalc', authMiddleware, adminMiddleware, _sorteoGate, _sorteoOwnerOnly, async (req, res) => {
   try {
-    if (_sorteoRunning) return res.status(409).json({ error: 'Ya se está recalculando: esperá un minuto.' });
-    const r = await _sorteoTick({ manual: true });
-    if (r && r.disabled) return res.status(400).json({ error: 'Los sorteos están apagados ("Sorteos visibles en la app"): no se recalcula.' });
-    if (r && r.busy) return res.status(409).json({ error: 'Otra instancia está recalculando: esperá un minuto.' });
-    res.json({ success: true, diag: _sorteoDiag });
+    if (_sorteoRunning) return res.status(409).json({ error: 'Ya se está recalculando: esperá a que termine.' });
+    const cfg = await _sorteosCfg();
+    if (!cfg.enabled) return res.status(400).json({ error: 'Los sorteos están apagados ("Sorteos visibles en la app"): no se recalcula.' });
+    let busy = false;
+    try { const lk = await Config.findOne({ key: _sorteoLockKey('tick') }).lean(); const v = lk && lk.value; busy = !!(v && Number(v.until) > Date.now() && !v.done); } catch (_) {}
+    if (busy) return res.status(409).json({ error: 'Otra instancia está recalculando: esperá a que termine.' });
+    _sorteoKick();
+    res.status(202).json({ success: true, started: true, max: SORTEO_STATS_MAX });
   } catch (e) { res.status(500).json({ error: 'Error del servidor' }); }
 });
 // Tickets de un cliente o un número (buscador del panel)
@@ -24936,7 +25057,9 @@ app.post('/api/admin/sorteos/:key/draw/:step', authMiddleware, adminMiddleware, 
       const cur = await _sorteoDrawGet(sorteosRules.drawKey(key, p.periodKey, kind, date)); if (cur && cur.seedHash) return res.json({ success: true, draw: _sorteoNoSeed(cur) });
       if (s.comingSoon || !s.enabled) return res.status(400).json({ error: 'El sorteo está apagado o en PRÓXIMAMENTE: no se publica la huella.' }); // #271c
       const why = sorteosRules.commitBlock(s, p, kind, date, now); if (why) return res.status(400).json({ error: why });
-      return res.json({ success: true, draw: _sorteoNoSeed(await _sorteoDrawCommit(cfg, key, p, kind, date, req.user.username)) });
+      // #128b: a mano NO se saltea en silencio la espera de las lecturas finales: avisa cuántos anotados faltan y pide confirmar (`force`).
+      if (kind === 'main' && b.force !== true) { const pend = await _sorteoPendingFinal(key, p); if (pend > 0) return res.status(409).json({ error: 'Todavía hay ' + pend + ' anotado(s) sin la lectura FINAL de lo apostado del período: si publicás la huella ahora, sus puntos y tickets quedan como están.', code: 'PENDING_FINAL', pendingFinal: pend }); }
+      return res.json({ success: true, draw: _sorteoNoSeed(await _sorteoDrawCommit(cfg, key, p, kind, date, req.user.username + (b.force === true ? ' (sin esperar lecturas finales)' : ''))) });
     }
     const r = await _sorteoDrawReveal(cfg, key, p, kind, date, req.user.username); if (r.blocked) return res.status(400).json({ error: r.blocked });
     res.json({ success: true, draw: r.draw });
@@ -25076,14 +25199,23 @@ async function _sorteoPrizeBlock(a, user, amount, label, admin, why) {
   try { await _alertMoneyAmbiguous('Premio del ' + label + ' (sorteos · ' + a.ref + ')', user.id, user.username, amount, why); } catch (_) {}
   return [409, { error: '🛑 VERIFICAR: JUGAYGANA no confirmó si el premio entró. NO se reintenta. Mirá el saldo / historial del cliente en JUGAYGANA y resolvelo con "✅ Ya entró" o "↩️ No entró" (sólo el admin general).', code: 'PRIZE_BLOCKED', blocked: true, ref: a.ref }];
 }
+// #128b: errores de `creditUserBalanceVerified` (sin `ambiguous`) en los que se SABE que el premio no entró: no había sesión / no se
+// pudo renovar (no se mandó nada), el usuario no existe en JUGAYGANA (no se mandó nada) o la plataforma rechazó por sesión inválida
+// (JSON explícito). La función sólo devuelve un texto: cualquier OTRO error (rechazo de negocio, HTML, timeout, red) no se puede
+// distinguir con seguridad ⇒ se trata como VERIFICAR.
+const SORTEO_CLEAN_REJECTS = ['No hay sesión válida', 'No se pudo renovar la sesión', 'Usuario no encontrado', 'Sesión inválida en JUGAYGANA'];
+function _sorteoCleanReject(err) { return typeof err === 'string' && SORTEO_CLEAN_REJECTS.includes(err.trim()); }
 // PAGO de un premio en PLATA (SORTEO EXTRA o quincenal) — adaptación a JUGAYGANA (sin reference idempotente). La garantía de UN solo
 // pago es LOCAL y en pasos:
 //   0) lock `pay-<ref>` (un pago a la vez por premio) y premio no `paid` / no `blocked`;
 //   1) marca `sending.<userId>` CONDICIONAL en el acta ANTES de mandar la plata (sólo si no hay sending / credited / paid / blocked):
 //      si el proceso muere después de mandar, el próximo intento encuentra `sending` y BLOQUEA en vez de volver a pagar;
-//   2) `jugaygana.creditUserBalanceVerified` (verifica por saldo; nunca reenvía a ciegas). Rechazo LIMPIO ⇒ se quita `sending`, `payErr`,
-//      502 (se puede reintentar). AMBIGUO o excepción ⇒ `blocked` + `payErr` "VERIFICAR" + `_alertMoneyAmbiguous`, SIN `credited`;
-//   3) confirmado ⇒ `credited.<userId>` enseguida (un reintento con `credited` NO vuelve a mandar plata);
+//   2) `jugaygana.creditUserBalanceVerified` (verifica por saldo; nunca reenvía a ciegas). Rechazo LIMPIO = sólo los errores en los
+//      que se sabe que NO se mandó o que la plataforma lo rechazó por sesión (`_sorteoCleanReject`) ⇒ se quita `sending`, `payErr`, 502
+//      (se puede reintentar). AMBIGUO, excepción o CUALQUIER otro error (#128b: el texto no permite distinguir un rechazo de negocio de
+//      un corte de red) ⇒ `blocked` + `payErr` "VERIFICAR" + `_alertMoneyAmbiguous`, SIN `credited`;
+//   3) confirmado ⇒ `credited.<userId>` enseguida (un reintento con `credited` NO vuelve a mandar plata). Si no se puede anotar,
+//      queda `blocked` + alerta (la plata entró: se resuelve con "ya entró");
 //   4) Transaction `srt-<ref>` → 5) `paid.<userId>` condicional → aviso al cliente.
 // Un premio `blocked` sólo se destraba con `POST …/pay-resolve` (admin general). Nada se reintenta solo.
 app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteoGate, _sorteoOwnerOnly, async (req, res) => {
@@ -25093,7 +25225,7 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
   try {
     const d = await _sorteoDrawGet(a.dk); const pa = _sorteoPrizeAmount(d, a); if (pa.err) return send(pa.err);
     const amount = pa.amount; const label = await _sorteoPrizeLabel(d, a); const uid = a.userId;
-    const user = await User.findOne({ id: uid }).select('id username isBlocked jugayganaUserId fcmToken fcmTokens').lean();
+    const user = await User.findOne({ id: uid }).select('id username isBlocked jugayganaUserId fcmToken fcmTokens fcmTokenContext notifPrefs').lean();
     if (d.paid && d.paid[uid]) { // ya marcado: si falta su Transaction (corte viejo), se crea ahora
       const pd = d.paid[uid]; let txMissing = false;
       if (user) { try { await _sorteoPrizeTx({ user, amount, label, ref: a.ref, key: a.key, periodKey: a.periodKey, kind: a.kind, date: a.date, credit: { verifiedByBalance: !!pd.verifiedByBalance, resolved: pd.resolved || null }, txId: pd.txId, admin: req.user }); } catch (e) { txMissing = true; logger.warn('[sorteos] Transaction del premio ' + a.ref + ': ' + e.message); } }
@@ -25119,12 +25251,15 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
     try { credit = await jugaygana.creditUserBalanceVerified(user.username, amount, user.jugayganaUserId || null); }
     catch (e) { credit = { success: false, ambiguous: true, error: e && e.message }; }
     if (!credit || credit.ambiguous) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, jugaygana.errToString((credit && credit.error) || 'sin respuesta de JUGAYGANA')));
-    if (!credit.success) { // rechazo LIMPIO: no entró nada ⇒ se suelta `sending` y se puede reintentar a mano
+    // #128b: `success:false` sin `ambiguous` NO alcanza para decir "no entró": el último error pudo ser HTML / timeout / red (verificado
+    // por saldo, pero con el cliente jugando el saldo se mueve). Sólo es LIMPIO lo de `_sorteoCleanReject`; el resto va a VERIFICAR.
+    if (!credit.success && !_sorteoCleanReject(credit.error)) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, 'JUGAYGANA devolvió un error sin confirmar si el premio entró: ' + jugaygana.errToString(credit.error || 'sin detalle')));
+    if (!credit.success) { // rechazo LIMPIO: no se mandó / la plataforma lo rechazó por sesión ⇒ se suelta `sending` y se puede reintentar a mano
       const err = jugaygana.errToString(credit.error || 'rechazado').slice(0, 200);
       let freed = false;
       try { const r = await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY, [F('sending') + '.at']: { $exists: true }, [F('credited')]: { $exists: false } }, { $unset: { [F('sending')]: '' }, $set: { [F('payErr')]: { at: new Date().toISOString(), by: req.user.username, error: err, ref: a.ref } } }); freed = !!(r && r.matchedCount); } catch (_) {}
       logger.error(`[sorteos] PAGO RECHAZADO ${a.ref} ${user.username} $${amount}: ${err}`);
-      return res.status(502).json({ error: 'JUGAYGANA rechazó la acreditación (' + err + '): NO entró nada.' + (freed ? ' Podés volver a tocar 💸 Acreditar.' : ' No se pudo liberar el premio en la base: va a pedir que lo resuelvas con "↩️ No entró".'), ref: a.ref });
+      return res.status(502).json({ error: 'No se pudo acreditar (' + err + '): NO se mandó nada.' + (freed ? ' Podés volver a tocar 💸 Acreditar.' : ' No se pudo liberar el premio en la base: va a pedir que lo resuelvas con "↩️ No entró".'), ref: a.ref });
     }
     // 3) confirmado ⇒ `credited` enseguida
     const txId = (credit.data && (credit.data.transfer_id || credit.data.transferId)) || null;
@@ -25134,10 +25269,14 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
       try { cw = await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY, [F('credited')]: { $exists: false } }, { $set: { [F('credited')]: cr }, $unset: { [F('sending')]: '' } }); if (!cw.matchedCount) break; }
       catch (e) { logger.error(`[sorteos] premio ${a.ref} ACREDITADO: no se pudo anotar "acreditado" (${e.message}), intento ${i + 1}/3`); await new Promise((r) => setTimeout(r, 400)); }
     }
-    if (!cw || !cw.matchedCount) { // la plata ENTRÓ pero no quedó anotada: `sending` sigue puesto ⇒ el próximo intento bloquea (no paga de nuevo)
-      logger.error(`[sorteos] premio ${a.ref} ACREDITADO en JUGAYGANA ($${amount} a ${user.username}) pero NO se pudo anotar. Queda en VERIFICAR.`);
-      try { await _emitAdminOnlyChatNote(user.id, user.username, '🛑 Premio del ' + label + ': $' + Number(amount).toLocaleString('es-AR') + ' SÍ se acreditó en JUGAYGANA, pero no se pudo anotar en la app. NO volver a acreditar: resolverlo en Sorteos con "✅ Ya entró".'); } catch (_) {}
-      return res.status(502).json({ error: 'El premio SE ACREDITÓ en JUGAYGANA pero no se pudo anotar en la app. NO lo vuelvas a acreditar: resolvelo con "✅ Ya entró".', code: 'PRIZE_BLOCKED', blocked: true, credited: true, ref: a.ref });
+    if (!cw || !cw.matchedCount) { // #128b: la plata ENTRÓ pero `credited` no se escribió: ¿ya estaba? ⇒ seguir; si no ⇒ BLOQUEADO + alerta
+      let again = null; try { again = await _sorteoDrawGet(a.dk); } catch (_) {}
+      if (again && again.paid && again.paid[uid]) return res.json({ success: true, alreadyPaid: true, paid: again.paid[uid] });
+      if (!(again && again.credited && again.credited[uid])) {
+        logger.error(`[sorteos] premio ${a.ref} ACREDITADO en JUGAYGANA ($${amount} a ${user.username}) pero NO se pudo anotar. Queda BLOQUEADO para resolver con "ya entró".`);
+        await _sorteoPrizeBlock(a, user, amount, label, req.user, 'el premio SÍ se acreditó en JUGAYGANA (confirmado) pero no se pudo anotar en la app: NO volver a acreditar, resolver con "✅ Ya entró"');
+        return res.status(502).json({ error: 'El premio SE ACREDITÓ en JUGAYGANA pero no se pudo anotar en la app. NO lo vuelvas a acreditar: resolvelo con "✅ Ya entró".', code: 'PRIZE_BLOCKED', blocked: true, credited: true, ref: a.ref });
+      }
     }
     return send(await _sorteoPrizeFinish(a, user, amount, label, credit, req.user));
   } catch (e) { logger.error('[sorteos] pay: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
@@ -25145,7 +25284,8 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
 });
 // RESOLVER un premio BLOQUEADO (sólo admin general, después de mirar el saldo / historial del cliente en JUGAYGANA):
 //   { entered: true }  "ya entró"  ⇒ se marca acreditado + Transaction + pagado SIN mandar plata;
-//   { entered: false } "no entró"  ⇒ se quita el bloqueo (y `sending`) para poder tocar 💸 Acreditar otra vez.
+//   { entered: false } "no entró"  ⇒ se quita el bloqueo (y `sending`) para poder tocar 💸 Acreditar otra vez; NO antes de 20 min del envío
+//                                   (`SORTEO_SENDING_FRESH_MS`: el primer intento puede seguir en vuelo).
 // Queda registrado quién y cuándo (`resolutions`). Sólo actúa si el premio está bloqueado (o con un envío a medias).
 app.post('/api/admin/sorteos/:key/pay-resolve', authMiddleware, adminMiddleware, _sorteoGate, _sorteoOwnerOnly, async (req, res) => {
   const a = _sorteoPrizeArgs(req); if (a.err) return res.status(a.err[0]).json(a.err[1]);
@@ -25158,11 +25298,15 @@ app.post('/api/admin/sorteos/:key/pay-resolve', authMiddleware, adminMiddleware,
     if (d.paid && d.paid[uid]) return res.json({ success: true, alreadyPaid: true, paid: d.paid[uid] });
     const blk = (d.blocked && d.blocked[uid]) || null, snd = (d.sending && d.sending[uid]) || null;
     if (!blk && !snd) return res.status(400).json({ error: 'Ese premio no está bloqueado: no hay nada que resolver.' });
-    const user = await User.findOne({ id: uid }).select('id username isBlocked fcmToken fcmTokens').lean(); if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
+    const user = await User.findOne({ id: uid }).select('id username isBlocked fcmToken fcmTokens fcmTokenContext notifPrefs').lean(); if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     const label = await _sorteoPrizeLabel(d, a); const at = new Date().toISOString();
     const log = { at, by: req.user.username, entered: b.entered, userId: uid, ref: a.ref, amount, was: blk ? String(blk.error || '').slice(0, 200) : 'envío a medias' };
     const stillBlocked = { $or: [{ [F('blocked')]: { $exists: true } }, { [F('sending')]: { $exists: true } }] };
     if (b.entered === false) {
+      // #128b: un envío anotado hace menos de 20 min puede seguir EN VUELO (el crédito verificado tarda, y el lock dura menos): no se
+      // libera todavía. "Ya entró" sí se puede marcar en cualquier momento (no manda plata).
+      const sentAt = new Date((snd && snd.at) || (blk && blk.at) || 0).getTime() || 0; const waitMs = sentAt + SORTEO_SENDING_FRESH_MS - Date.now();
+      if (waitMs > 0) { const mins = Math.max(1, Math.ceil(waitMs / 60000)); return res.status(409).json({ error: 'El envío de este premio se anotó hace menos de ' + Math.round(SORTEO_SENDING_FRESH_MS / 60000) + ' minutos y todavía puede estar en curso: esperá ' + mins + ' minuto' + (mins === 1 ? '' : 's') + ' y volvé a mirar el saldo del cliente antes de marcar "no entró".', code: 'SENDING_FRESH', waitMin: mins }); }
       if (d.credited && d.credited[uid]) return res.status(400).json({ error: 'Ese premio figura ACREDITADO (confirmado por JUGAYGANA): no se puede marcar como "no entró". Tocá 💸 Acreditar para terminar de registrarlo.' });
       const r = await Config.collection.updateOne(Object.assign({ key: SORTEO_DRAWS_KEY, [F('credited')]: { $exists: false }, [F('paid')]: { $exists: false } }, stillBlocked), { $unset: { [F('blocked')]: '', [F('sending')]: '', [F('payErr')]: '' }, $push: { ['value.' + a.dk + '.resolutions']: log } });
       if (!r || !r.matchedCount) return res.status(409).json({ error: 'El registro de ese premio cambió: recargá la sección.' });
@@ -25226,7 +25370,7 @@ app.post('/api/admin/sorteos/explain', authMiddleware, adminMiddleware, _sorteoG
   try {
     const userId = String((req.body && req.body.userId) || ''); const user = await User.findOne({ id: userId }).select('id username role').lean();
     if (!user || user.role !== 'user') return res.status(404).json({ error: 'Cliente no encontrado' });
-    const cfg = await _sorteosCfg(); if (!cfg.enabled) return res.status(400).json({ error: 'Los sorteos están apagados en la sección Sorteos.' });
+    const { cfg } = await _sorteosCfgApp(); if (!cfg.enabled) return res.status(400).json({ error: 'Los sorteos están apagados en la sección Sorteos.' });
     const vars = sorteosRules.explainVars(cfg, new Date());
     const text = String((await renderSystemCommand('/sys_sorteo_explain', SORTEO_EXPLAIN_DEFAULT, vars)) || '').replace(/\n{3,}/g, '\n\n').trim();
     if (!text) return res.status(400).json({ error: 'La explicación está vacía en COMANDOS (/sys_sorteo_explain).' });

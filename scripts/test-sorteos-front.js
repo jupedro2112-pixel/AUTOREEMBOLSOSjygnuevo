@@ -42,7 +42,7 @@ const tick = () => new Promise((r) => setImmediate(r));
   S.open('gran'); const g = mk('srtBody').innerHTML; must(g, 'Empieza en', 'Ya estás anotado en el Gran Sorteo', '+10 pts', 'Bases y condiciones · Gran Sorteo', 'Quincenal $200.000', '#00077', 'semilla', '4 semanas seguidas', 'Los tickets se empiezan a emitir', 'SORTEO EXTRA');
   if (g.includes('Cómo anotarte')) throw new Error('bloque de anotarse visible estando registrado'); if (/iPhone/.test(g)) throw new Error('la ventana del Gran Sorteo menciona el premio del mensual'); console.log('✔ ventana Gran Sorteo OK');
   S.terms('gran'); if (mk('srtTerms').hidden !== false) throw new Error('capa de Bases no abrió'); must(mk('srtTermsBody').innerHTML, 'Fechas'); S.termsClose(); if (mk('srtTerms').hidden !== true) throw new Error('Bases no cerró');
-  S.open('mensual'); S.step('community'); if (opened.length) throw new Error('esta app no tiene Comunidad: no tiene que abrir nada (' + opened[0] + ')');
+  S.open('mensual'); S.step('community'); if (opened.length) throw new Error('sin link de Comunidad cargado no tiene que abrir nada (' + opened[0] + ')');
   S.step('phone'); if (modals[modals.length - 1] !== 'verifyPhoneModal' || mk('srtModal').hidden !== true) throw new Error('paso celular');
   S.open('mensual'); S.step('deposit'); if (modals[modals.length - 1] !== 'depositModal') throw new Error('paso carga');
   S.close(); console.log('✔ Bases y pasos (celular, carga; sin Comunidad) OK');

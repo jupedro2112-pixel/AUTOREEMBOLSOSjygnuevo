@@ -8,6 +8,48 @@
 
 ## Sesión 2026-12-04
 
+### 128b. Correcciones de la auditoría de SORTEOS (#128): motor de puntos, cierre y pago — PWA v67 · admin-sw v53
+- **Por qué:** auditoría independiente del #128 (commit 6d72dd8). No encontró camino de pago doble, pero sí defectos en el motor de
+  puntos. Se verificó cada uno contra el código y se corrigió. Sigue todo APAGADO de fábrica (`featureFlags.sorteos`).
+- **C1 — regalos sin `userId`.** Los reembolsos (diario / semanal / mensual) y `/api/admin/bonus` guardan la Transaction sólo con
+  `username`: el agregado de regalos agrupaba por `userId` y nunca los restaba de `realShare`. Ahora agrupa por `{userId, username}` y
+  suma por id + por username (minúsculas). Revisados TODOS los creadores: el resto de los regalos y TODAS las cargas llevan `userId`
+  (las cargas no se perdían).
+- **C2 / P4 — una cola GLOBAL y carga conservadora.** El motor quedó en 3 pasos (`_sorteoPrep` → cola `_sorteoQueuePick` +
+  `_sorteoStats` → `_sorteoScoreOne`): el tope ya no se gasta en orden fijo (el Gran Sorteo no se queda sin lecturas). Tope 400
+  consultas HTTP por pasada (antes 1.500; cuenta cada tramo y cada búsqueda de id), pausa 150 ms, ANOTADOS primero y 15% reservado al
+  resto. Los logs `info` por consulta se fueron: los sorteos usan `referralRevenueService.getUserWageredForDateRange` (función nueva,
+  aparte; `getActiveToken({quiet:true})`). `getUserNetwinForDateRange` (reembolsos / referidos) NO cambió.
+- **P1 — jugadores que siempre fallan.** Todo intento anota `statTryAt` y la cola ordena por `max(statAt, statTryAt)`; 3 fallas seguidas
+  ⇒ se reintenta cada 6 h; "sin id de JUGAYGANA" (`noJg`) no cuenta para el corte de 25 fallas y se vuelve a buscar una vez por día.
+- **P2 — un 200 sin `totals` ya no es "apostó 0".** La función nueva exige `totals` (sin `ARS` = 0 válido; sin `totals`, HTML, `total_bets`
+  inválido = lectura fallida). Además un 0 donde antes se leyó apostado (`SorteoScore.segMax`) se descarta: no marca lectura final ni
+  guarda el tramo cerrado en 0.
+- **P3 / C4 — cierre.** Lectura FINAL = hasta el fin del período y tomada ≥ 3 h después del cierre. La huella automática espera sólo a
+  los ANOTADOS con id sin lectura final, como mucho 24 h (antes: a todos, 3 días) ⇒ sale entre +6 h y +24 h; las Bases y el panel lo
+  dicen. `revealAt` del acta = `max(fecha nominal, huella real + 12 h)` y la app muestra la del acta. A mano: 409 `PENDING_FINAL` con
+  la cantidad y `confirm` en el panel (`force`); el panel muestra cuántos faltan.
+- **C3 — "Recalcular" en segundo plano** (202 al instante; el panel refresca solo con `diag.running`). Toast corregido ("1girox").
+- **C5 / P5 / P6 — pago.** Acreditado pero `credited` no escrito ⇒ se relee; si no está, `blocked` + `_alertMoneyAmbiguous` (antes sólo
+  una nota). "No entró" se rechaza hasta 20 min después del envío (409 `SENDING_FRESH`, dice cuántos minutos faltan). Un
+  `success:false` sin `ambiguous` sólo es rechazo limpio si es uno de 4 errores explícitos (`SORTEO_CLEAN_REJECTS`); cualquier otro va a
+  VERIFICAR (bloqueado), porque `creditUserBalanceVerified` devuelve sólo un texto y no se puede distinguir un rechazo de negocio de un
+  corte. No se tocó `jugaygana.js`.
+- **C6** anotados leídos después de las lecturas + `joined` sólo-verdadero en período en curso. **C7** `notifPrefs` + `fcmTokenContext`
+  en los selects de pay / pay-resolve. **C8** titulares propios: + `hgcash.accountName`, + `Config['ourHolders']` (array, sin UI), +
+  CUIT de cuentas Finpro; CUIT consultado con y sin guiones.
+- **C9 — Comunidad.** El comentario "esta app no tiene Comunidad" era falso: se restauró el requisito (apagado de fábrica) con el link
+  `Config['communityConfig'].channelUrl`. Sin link no se pide ni se puede tildar.
+- **Decidido NO hacer:** tocar `jugaygana.creditUserBalanceVerified` para que exponga el tipo de error (función central de plata: se
+  prefirió ser conservador del lado de sorteos); UI para `Config['ourHolders']`; normalizar `fromCUIT` en la colección.
+- **Archivos:** `server.js` (bloque SORTEOS), `src/services/referralRevenueService.js` (función nueva + `quiet`), `src/services/sorteos.js`,
+  `src/models/SorteoScore.js` (`statTryAt`, `statFails`, `noJg`, `segMax`), `public/js/sorteos.js`, `public/index.html`,
+  `public/firebase-messaging-sw.js`, `public/admin-sw.js`, `public/adminprivado2026/admin.js`, `scripts/test-sorteos-{rules,server,front}.js`,
+  docs.
+- **Sin verificar (no hay node_modules ni acceso a JUGAYGANA):** el formato real de `royalty-statistics` para un jugador SIN juego (si
+  viniera sin `totals`, esos jugadores quedarían como lectura fallida: no pierden puntos, pero un anotado así haría esperar la huella
+  las 24 h); el ritmo real de 400 consultas; las escrituras condicionales contra Mongo real; el panel en un navegador.
+
 ### 128. 🏆 SORTEOS (mensual + Gran Sorteo) — réplica #271 → #271d de BUFFALOGIROX adaptada a JUGAYGANA, APAGADOS de fábrica — PWA v66 · admin-sw v52
 - **Qué es:** dos sorteos con ranking ('mensual' y 'gran'): 1° premio por TICKETS numerados (rifa verificable: huella + semilla sobre una
   lista CONGELADA), 2° y 3° por ranking de PUNTOS, SORTEO EXTRA en plata y quincenales, aviso semanal (lunes) y explicación desde Soporte.

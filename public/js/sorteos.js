@@ -205,7 +205,7 @@
             if (k === 'notif') { if (VIP.appTest && VIP.appTest.activateNotifs) VIP.appTest.activateNotifs(); else if (VIP.notifications && VIP.notifications.requestNotificationPermission) VIP.notifications.requestNotificationPermission(); setTimeout(load, 4000); return; }
             if (k === 'phone') { close(); VIP.ui.showModal('verifyPhoneModal'); return; }
             if (k === 'deposit') { close(); VIP.ui.showModal('depositModal'); return; }
-            if (k === 'community') return; // esta app no tiene Comunidad (el requisito nunca se pide)
+            if (k === 'community') { const u = _data && _data.communityUrl; if (u && /^https?:\/\//i.test(u)) window.open(u, '_blank', 'noopener'); return; } // link del canal de la sección Comunidad
         } catch (_) {}
     }
     async function join(key) {

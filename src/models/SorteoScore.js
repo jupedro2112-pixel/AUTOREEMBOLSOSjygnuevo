@@ -21,6 +21,13 @@ const schema = new mongoose.Schema({
   statAt: { type: Date, default: null },
   statUntil: { type: Date, default: null },
   segs: { type: mongoose.Schema.Types.Mixed, default: null },
+  // #128b: `statTryAt` = último INTENTO de lectura (bien o mal: ordena la cola), `statFails` = fallas seguidas (3 ⇒ se reintenta cada 6 h),
+  // `noJg` = sin id de JUGAYGANA (se reintenta una vez por día; no frena la huella), `segMax` = lo más alto leído de cada tramo
+  // (un 0 donde antes hubo apostado se descarta como lectura fallida).
+  statTryAt: { type: Date, default: null },
+  statFails: { type: Number, default: 0 },
+  noJg: { type: Boolean, default: false },
+  segMax: { type: mongoose.Schema.Types.Mixed, default: null },
   tickets: { type: Number, default: 0 },          // #981: tickets emitidos (total) y por origen
   ticketsPlay: { type: Number, default: 0 },
   ticketsDays: { type: Number, default: 0 },

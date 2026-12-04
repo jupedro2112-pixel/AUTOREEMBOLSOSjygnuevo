@@ -119,13 +119,20 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
 - **Sorteos (#128, réplica #271–#271d de BUFFALOGIROX adaptada a JUGAYGANA):** interruptor `featureFlags.sorteos` (APAGADO de fábrica) +
   `Config['sorteos'].enabled` (también apagado). Todo el server vive en UN bloque (`// ===== #271 SORTEOS` … `// ===== fin #271 SORTEOS =====`,
   marcas de la fuente: el test lo corta por ahí): ruta/cron nuevo de sorteos va adentro y respeta `_sorteoGate` / `_sorteosOn()`. Los puntos
-  salen del APOSTADO de JUGAYGANA (`royalty-statistics` → `totalBets`, UNA consulta por jugador): en serie, con tope por pasada
-  (`SORTEO_STATS_MAX`) y en ronda; una consulta que falla NO toca lo guardado — no subir el tope ni paralelizar sin medir. El registro
+  salen del APOSTADO de JUGAYGANA (`royalty-statistics` → `total_bets`, UNA consulta por jugador, por
+  `referralRevenueService.getUserWageredForDateRange` — función sólo de sorteos, estricta y sin logs; NO usar `getUserNetwinForDateRange`
+  acá): en serie, tope CONSERVADOR por pasada (`SORTEO_STATS_MAX`=400, mismo host que mueve la plata) en UNA cola global entre sorteos
+  (anotados primero, por "hace más que no se intenta"); una consulta que falla NO toca lo guardado y un 200 sin totales NO es "apostó 0" —
+  no subir el tope ni paralelizar sin medir. Un regalo/bono nuevo tiene que entrar en `SORTEO_GIFT_MATCH` (los reembolsos y el bono manual
+  se guardan sólo con `username`: el agregado ya suma por id y por nombre). La huella automática del 1° premio espera las lecturas finales
+  de los ANOTADOS, como mucho 24 h (`FINAL_WAIT_H`); si se tocan esos tiempos, mantener `revealAt` ≥ huella + 12 h y las Bases al día. El registro
   `Config['sorteodraws']` se escribe POR CAMPO y condicional, nunca el objeto entero. **Premios en plata SOLO por
   `POST /api/admin/sorteos/:key/pay`** (`jugaygana.creditUserBalanceVerified`; acá no hay reference idempotente ni rollover): pago en pasos
-  `sending` (antes de mandar) → `credited` → Transaction `srt-<ref>` → `paid`. Un resultado ambiguo / excepción / intento a medias deja el
+  `sending` (antes de mandar) → `credited` → Transaction `srt-<ref>` → `paid`. Un resultado ambiguo / excepción / intento a medias / error que no sea un rechazo explícito
+  (`SORTEO_CLEAN_REJECTS`) deja el
   premio `blocked` (+ `payErr` VERIFICAR + `_alertMoneyAmbiguous`) y SOLO el admin general lo destraba con `…/pay-resolve` ("ya entró" /
-  "no entró"). No agregar reintentos automáticos, no marcar `credited` sin confirmación, no soltar `sending` salvo rechazo limpio. Detalle en
+  "no entró"). No agregar reintentos automáticos, no marcar `credited` sin confirmación, no soltar `sending` salvo rechazo limpio, no permitir
+  "no entró" antes de 20 min del envío (`SORTEO_SENDING_FRESH_MS`). Detalle en
   `docs/ARCHITECTURE.md` §13. Tests: `node scripts/test-sorteos-{rules,server,front}.js`.
 - **Multi-instancia (AWS EB):** los crons son `setInterval` en CADA instancia; su
   idempotencia depende de índices únicos (EncuestaFire.slotKey, InactividadFire.fireKey,
