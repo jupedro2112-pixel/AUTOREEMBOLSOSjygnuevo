@@ -932,7 +932,7 @@ async function _verifyMoneyByBalance(username, before, expectedDelta, label, min
 }
 const _AMBIGUOUS_MSG = (label, why) => `JUGAYGANA no confirmó ${label} (${why}) y no se pudo verificar por saldo. NO reintentar a ciegas: VERIFICAR el saldo del cliente en JUGAYGANA antes de repetir la operación.`;
 
-async function creditUserBalanceVerified(username, amount, jugayganaUserId = null) {
+async function creditUserBalanceVerified(username, amount, jugayganaUserId = null, opts = {}) {
   console.log(`💰 Cargando $${amount} a ${username} (individual_bonus, verificado)${jugayganaUserId ? ' [usando ID guardado]' : ''}`);
 
   const ok = await ensureSession();
@@ -1039,7 +1039,15 @@ async function creditUserBalanceVerified(username, amount, jugayganaUserId = nul
         console.error(`🛑 creditUserBalanceVerified(${username}, $${amount}) AMBIGUO — sin reintento: ${msg}`);
         return { success: false, ambiguous: true, error: msg };
       }
-      // not_applied → el saldo no se movió: reintentar es seguro.
+      // not_applied → el saldo no se movió: reintentar es seguro… salvo que el primer envío se aplique TARDE (la prueba real de
+      // Sorteos #128d lo mostró: corte sin respuesta + crédito aplicado 30 s después ⇒ el reintento también entra = pago doble).
+      // `opts.noRetryAfterAmbiguous` (opcional; lo usan los premios de sorteos): en vez de reenviar, corta como AMBIGUO para que
+      // una persona lo verifique. Sin la opción el comportamiento es el de siempre.
+      if (opts && opts.noRetryAfterAmbiguous) {
+        const msg = _AMBIGUOUS_MSG(`el crédito de $${amount}`, lastError);
+        console.error(`🛑 creditUserBalanceVerified(${username}, $${amount}) sin respuesta clara y saldo sin cambios — NO se reenvía (noRetryAfterAmbiguous): ${msg}`);
+        return { success: false, ambiguous: true, error: msg, hadAmbiguousAttempt: true };
+      }
     }
 
     if (attempt < 3) {
@@ -1751,6 +1759,8 @@ module.exports = {
   creditUserBalance,
   /** individual_bonus SIN reenvío a ciegas: verifica por saldo y devuelve `ambiguous:true` si no puede confirmar (lotes con regalo). */
   creditUserBalanceVerified,
+  /** Búsqueda tri-estado (found / not_found / error): un fallo de la API NO es "no existe". #128d: faltaba exportarla. */
+  lookupUserOrError,
   depositToUser,
   withdrawFromUser,
   changeUserPassword,

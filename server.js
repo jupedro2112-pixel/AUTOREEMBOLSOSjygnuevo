@@ -25297,7 +25297,7 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
     if (!claim || !claim.matchedCount) return res.status(409).json({ error: 'El registro de ese premio cambió (otro admin lo está tocando o ya no es el ganador): recargá la sección. No se mandó nada.' });
     // 2) crédito verificado (una excepción = no se sabe ⇒ ambiguo)
     let credit;
-    try { credit = await jugaygana.creditUserBalanceVerified(user.username, amount, user.jugayganaUserId || null); }
+    try { credit = await jugaygana.creditUserBalanceVerified(user.username, amount, user.jugayganaUserId || null, { noRetryAfterAmbiguous: true }); } // #128d: un premio NUNCA se reenvía solo tras un envío sin respuesta
     catch (e) { credit = { success: false, ambiguous: true, error: e && e.message }; }
     if (!credit || credit.ambiguous) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, jugaygana.errToString((credit && credit.error) || 'sin respuesta de JUGAYGANA')));
     // #128b: `success:false` sin `ambiguous` NO alcanza para decir "no entró": el último error pudo ser HTML / timeout / red (verificado
