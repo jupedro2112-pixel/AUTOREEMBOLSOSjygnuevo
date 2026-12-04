@@ -10,7 +10,7 @@
 
 ### 127b. Correcciones de la auditoría del #127 (bono general de carga) + dos bugs viejos de bonos en la carga — admin-sw v51
 - **Contexto:** la auditoría independiente del #127 no encontró nada grave; se corrigen los detalles que marcó. Sin cambios de diseño:
-  NO se agrega un "sin bono general" en la carga manual ni se toca el tope 30% (las dos cosas esperan decisión del owner).
+  NO se agrega un "sin bono general" en la carga manual ni se le pone el tope 30% (las dos cosas, decididas por el owner 2026-12-04: así como está).
 - **Toast del panel tras una carga manual:** antes armaba `monto + bonus tipeado` aunque el general lo hubiera reemplazado. Ahora
   `/api/admin/deposit` devuelve también `generalBonusStatus` (`applied` / `pending` / `ambiguous` / `failed` / `unknown` / null) y
   `replacedAgentBonus`, y el toast muestra el bono REAL: con `data.generalBonus` → "incluye BONO GENERAL +X%: $Y (en lugar de tu bonus de
