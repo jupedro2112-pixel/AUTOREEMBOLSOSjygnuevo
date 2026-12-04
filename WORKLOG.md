@@ -9,6 +9,7 @@
 ## Sesión 2026-12-04
 
 ### 128c. Segunda auditoría de SORTEOS (#128b): id tri-estado, premio que "ENTRÓ", latido del pago, "hasta ayer" — admin-sw v54
+- **#128d (hallado por la prueba real de punta a punta):** el admin inicial que siembra el arranque en una base NUEVA no podía entrar ("Credenciales inválidas"): la clave se hasheaba dos veces (`bcrypt.hash` en el arranque + el pre-save del modelo). Ahora va en claro al `create`. No afecta a una base con el admin ya creado.
 - **Por qué:** segunda revisión independiente (commit 3ddfecd). Nada grave; se verificó y corrigió cada punto. Todo sigue APAGADO.
 - **M1 — buscar el id.** `resolveJugayganaUserId` (`getUserInfo`) devuelve null tanto para "no existe" como para HTML / timeout: una
   falla marcaba `noJg` (24 h sin leer, fuera del corte y de la espera de la huella). Los sorteos ahora usan
