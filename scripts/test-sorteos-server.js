@@ -30,10 +30,10 @@ const DAYS = [{ _id: { u: 'u1', d: '2026-12-10' }, total: 50000 }, { _id: { u: '
 // regalos/bonos locales del período, como los devuelve el $group REAL: los reembolsos y el bono manual NO guardan userId (sólo username, y puede venir
 // con otras mayúsculas); el resto sí. lalodj recibió $20.000 con userId + $30.000 sólo con username = $50.000.
 const GIFTS = [{ _id: { u: 'u1', n: 'lalodj' }, total: 20000 }, { _id: { u: null, n: 'LaloDJ ' }, total: 30000 }, { _id: { n: 'otrocliente' }, total: 999999 }];
-const Transaction = { aggregate: async (pipe) => { const t = JSON.stringify(pipe); return t.includes('$dateToString') ? DAYS : (t.includes('fire_reward') ? GIFTS : DEPS); },
+const Transaction = { aggregate: async (pipe) => { const t = JSON.stringify(pipe); if (t.includes('fire_reward')) store.giftPipe = pipe; return t.includes('$dateToString') ? DAYS : (t.includes('fire_reward') ? GIFTS : DEPS); },
   findOne: (f) => q(() => f.$or ? (store.txs.find((t) => f.$or.some((o) => (o.id && t.id === o.id) || (o['metadata.sorteoRef'] && t.metadata.sorteoRef === o['metadata.sorteoRef']))) || null) : f['metadata.sorteoRef'] ? (store.txs.find((t) => t.metadata.sorteoRef === f['metadata.sorteoRef']) || null) : (DEPS.some((d) => d._id === f.userId) ? { _id: 1 } : null)),
   create: async (d) => { if (txFail > 0) { txFail--; throw new Error('base caída'); } if (store.txs.some((t) => t.id === d.id)) throw Object.assign(new Error('E11000 id'), { code: 11000 }); store.txs.push(d); return d; }, distinct: async () => ['u1', 'u2', 'u3'] };
-const User = { findOne: (f) => q(() => users.find((u) => u.id === f.id) || null),
+const User = { updateOne: async (f, u) => { const x = users.find((y) => y.id === f.id); if (x && !x.jugayganaUserId) { Object.assign(x, u.$set); return { modifiedCount: 1 }; } return { modifiedCount: 0 }; }, findOne: (f) => q(() => users.find((u) => u.id === f.id) || null),
   find: (f) => q(() => users.filter((u) => (!f.id || !f.id.$in || f.id.$in.includes(u.id)) && (f.$or ? (u.isBlocked === true || (Array.isArray(u.fraudFlags) && u.fraudFlags.length > 0) || (u.role && u.role !== 'user')) : (u.role === 'user' && !u.isBlocked)))) };
 const cmp = (x, y) => (x instanceof Date || y instanceof Date ? new Date(x).getTime() - new Date(y).getTime() : (x < y ? -1 : x > y ? 1 : 0));
 const match = (s, f) => Object.keys(f).every((k) => { const v = f[k]; if (k === '$or') return v.some((o) => match(s, o)); if (v && typeof v === 'object' && !(v instanceof Date) && !(v instanceof RegExp)) { if ('$gt' in v && !(s[k] != null && cmp(s[k], v.$gt) > 0)) return false; if ('$gte' in v && !(s[k] != null && cmp(s[k], v.$gte) >= 0)) return false; if ('$lt' in v && !(s[k] != null && cmp(s[k], v.$lt) < 0)) return false; if ('$lte' in v && !(s[k] != null && cmp(s[k], v.$lte) <= 0)) return false; if ('$ne' in v && s[k] === v.$ne) return false; if ('$in' in v && !v.$in.includes(s[k])) return false; if ('$nin' in v && v.$nin.includes(s[k])) return false; return true; } if (v instanceof RegExp) return v.test(String(s[k] || '')); return s[k] === v; });
@@ -49,15 +49,18 @@ const SorteoTicket = { countDocuments: async (f) => store.tickets.filter((t) => 
 const SorteoCounter = { findOneAndUpdate: (f, u) => q(() => { const k = f.key + ':' + f.periodKey; store.counters[k] = (store.counters[k] || 0) + u.$inc.next; return { key: f.key, periodKey: f.periodKey, next: store.counters[k] }; }) };
 const BankMovement = { find: (f) => q(() => store.bank.filter((m) => match(m, f))) };
 // JUGAYGANA simulada. `jg.bets(username)` = total_bets del rango pedido; `jg.failFor` = usuarios cuya consulta falla; `jg.down` = todo falla.
-const jg = { calls: 0, asked: [], failFor: new Set(), zeroFor: new Set(), noTotals: false, down: false, onAsk: null, resolves: 0, credit: [], creditCalls: 0,
+const jg = { calls: 0, asked: [], failFor: new Set(), zeroFor: new Set(), noTotals: false, down: false, onAsk: null, resolves: 0, lookupErr: false, noSession: false, bets: null, onCredit: null, credit: [], creditCalls: 0,
   getUserNetwinForDateRange: async () => { throw new Error('los sorteos NO usan getUserNetwinForDateRange (#128b): usan getUserWageredForDateRange'); },
   // la función de sorteos del servicio: estricta (sin `totals` ⇒ success:false) y sin logs
   getUserWageredForDateRange: async (username, jgId, from, to) => { jg.calls++; jg.asked.push({ username, jgId, from, to, label: 'sorteo' }); if (jg.onAsk) await jg.onAsk(username);
-    if (jg.down || jg.failFor.has(username)) return { success: false, error: 'HTTP 503' }; if (jg.noTotals) return { success: false, error: 'respuesta sin totales' };
+    if (jg.noSession) return { success: false, error: 'No hay sesión válida en JUGAYGANA.' }; if (jg.down || jg.failFor.has(username)) return { success: false, error: 'HTTP 503' }; if (jg.bets) return { success: true, totalBets: jg.bets(username, from, to), noCurrency: false }; if (jg.noTotals) return { success: false, error: 'respuesta sin totales' };
     if (jg.zeroFor.has(username)) return { success: true, totalBets: 0, noCurrency: true }; return { success: true, totalBets: username === 'lalodj' ? 1200000 : 50000, noCurrency: false }; } };
 // creditUserBalanceVerified: cada llamada consume un modo de `jg.credit` ('fail' rechazo limpio · 'ambiguous' · 'throw'); sin modo = OK.
 const jugaygana = { errToString: (e) => (typeof e === 'string' ? e : (e && e.message) || JSON.stringify(e)),
-  creditUserBalanceVerified: async (username, amount, jgId) => { jg.creditCalls++; const mode = jg.credit.shift() || 'ok';
+  // búsqueda tri-estado del id (M1): `found` / `not_found` / `error` (HTML, timeout…)
+  lookupUserOrError: async (username) => { jg.resolves++; if (jg.lookupErr) return { status: 'error', error: 'API bloqueada (HTML)' }; if (username === 'nuevito') return { status: 'found', user: { id: 103, username: 'Nuevito' } }; if (username === 'casiigual') return { status: 'found', user: { id: 555, username: 'casiigual2' } }; return { status: 'not_found' }; },
+  creditUserBalanceVerified: async (username, amount, jgId) => { jg.creditCalls++; const mode = jg.credit.shift() || 'ok'; if (jg.onCredit) await jg.onCredit();
+    if (mode === 'sessAfterHtml') return { success: false, error: 'Sesión inválida en JUGAYGANA', hadAmbiguousAttempt: true }; // intento 1 HTML, intento 3 sesión inválida
     if (mode === 'fail') return { success: false, error: 'Sesión inválida en JUGAYGANA' }; // rechazo EXPLÍCITO (limpio)
     if (mode === 'biz') return { success: false, error: 'Saldo de agente insuficiente' }; // texto libre: no se puede distinguir de un corte ⇒ VERIFICAR
     if (mode === 'net') return { success: false, error: 'timeout of 15000ms exceeded' };
@@ -87,6 +90,7 @@ const Config = {
     for (const [k, v] of Object.entries(update.$push || {})) if (k.startsWith('value.')) { const cur = vals({ value: store.config[filter.key] }, k)[0]; setPath(store.config[filter.key], k.slice(6), (Array.isArray(cur) ? cur : []).concat([clone(v)])); }
     return { matchedCount: exists ? 1 : 0, upsertedCount: exists ? 0 : 1 };
   } } };
+const timers = []; // setInterval simulado: el test dispara a mano el latido del lock del pago
 const routes = {}; const reg = (m) => (p, ...h) => { routes[m + ' ' + p] = h.filter((x) => typeof x === 'function'); };
 const app = { get: reg('GET'), post: reg('POST'), put: reg('PUT') };
 const ctx = { require: (p) => { if (p.endsWith('SorteoEntry')) return SorteoEntry; if (p.endsWith('SorteoScore')) return SorteoScore; if (p.endsWith('SorteoTicket')) return SorteoTicket; if (p.endsWith('SorteoCounter')) return SorteoCounter; if (p.endsWith('SorteoImage')) return { findOne: () => q(null), create: async () => ({}), deleteOne: () => q(null) }; if (p.endsWith('/sorteos')) return R; return require(p); },
@@ -95,7 +99,7 @@ const ctx = { require: (p) => { if (p.endsWith('SorteoEntry')) return SorteoEntr
   renderSystemCommand: async (name, fb, vars) => String(fb).replace(/\{(\w+)\}/g, (m, k) => (vars && k in vars ? String(vars[k]) : m)),
   Message: { create: async (d) => { store.msgs.push({ to: d.receiverId, content: d.content, o: { metadata: d.metadata } }); return Object.assign({ timestamp: new Date() }, d); } },
   io: { to: () => ({ emit() {} }) }, notifyAdmins() {}, sendPushIfOffline: async () => ({ sent: 0 }),
-  referralRevenueService: jg, resolveJugayganaUserId: async (id) => { jg.resolves++; return id === 'u3' ? 103 : null; }, jugaygana,
+  referralRevenueService: jg, resolveJugayganaUserId: async () => { throw new Error('los sorteos NO usan resolveJugayganaUserId (#128c): usan jugaygana.lookupUserOrError'); }, jugaygana,
   getHgcashConfig: async () => ({ accountName: 'CUENTA HG SRL' }), _fpCuitOf: (a) => a.cuit || null,
   _alertMoneyAmbiguous: async (ctxName, userId, username, amount, err) => { store.alerts.push({ ctx: ctxName, userId, username, amount, err }); },
   _hgAccounts: [{ titular: 'NUESTRA SA' }], _fpAccounts: [], _fpHolderOf: (a) => a.holder || '',
@@ -106,7 +110,7 @@ const ctx = { require: (p) => { if (p.endsWith('SorteoEntry')) return SorteoEntr
   getNotifCenterConfig: async () => ({ monthlyCap: 8 }),
   _createNotifBatchFromBody: async (body, by) => { store.batches.push({ body, by }); return { http: 200, body: { success: true, totals: { recipients: body.usernames.length } } }; },
   logger: { info() {}, warn(m) { store.warn = m; }, error(m) { store.err = m; } },
-  Transaction, User, uuidv4: () => 'id-' + Math.random().toString(16).slice(2), crypto: require('crypto'), setTimeout: (f, ms) => { if (Number(ms) <= 1000) Promise.resolve().then(f); return 0; }, setInterval: () => 0, console, Date, Math, Object, Array, JSON, Number, String, Boolean, Promise, Map, Set, RegExp, BigInt, Error, Buffer, isNaN, parseInt, parseFloat, process: { env: {} },
+  Transaction, User, uuidv4: () => 'id-' + Math.random().toString(16).slice(2), crypto: require('crypto'), setTimeout: (f, ms) => { if (Number(ms) <= 1000) Promise.resolve().then(f); return 0; }, setInterval: (f, ms) => { timers.push({ f, ms, on: true }); return timers.length; }, clearInterval: (id) => { if (timers[id - 1]) timers[id - 1].on = false; }, console, Date, Math, Object, Array, JSON, Number, String, Boolean, Promise, Map, Set, RegExp, BigInt, Error, Buffer, isNaN, parseInt, parseFloat, process: { env: {} },
   sendNotificationToUsernames: async (U, names, title, body, data) => { store.pushes.push({ names, title, body, data }); return { success: true, successCount: names.length }; }, _emitAdminOnlyChatNote: async (id, u, t) => { store.notes.push(t); } };
 vm.createContext(ctx); vm.runInContext(block, ctx);
 const call = async (key, req) => {
@@ -170,7 +174,8 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
   console.log('✔ join: 400 sin celular verificado · ok mensual y gran · Comunidad: sin link no se pide, con link se declara');
   // --- motor
   r = await recalc(); assert.ok(r.status === 202 && r.out.started === true, 'C3: responde enseguida, la pasada va en segundo plano'); const diag = store.config.sorteodiag; if (!diag || diag.lastError) throw new Error('tick: ' + JSON.stringify(diag));
-  assert.ok(!diag.running && diag.stats.asked === 2 && diag.stats.queued === 2 && diag.stats.max === 400, 'C3: al terminar no queda "corriendo" (el mensual se leyó hace instantes al prender los sorteos: en esta pasada sólo el Gran Sorteo): ' + JSON.stringify(diag.stats));
+  assert.ok(!diag.running && diag.stats.asked === 4 && diag.stats.queued === 2 && diag.stats.max === 400, // 2 jugadores × (hasta ayer + hasta ahora: primera lectura, B4)
+    'C3: al terminar no queda "corriendo" (el mensual se leyó hace instantes al prender los sorteos: en esta pasada sólo el Gran Sorteo): ' + JSON.stringify(diag.stats));
   r = await call('GET /api/admin/sorteos'); assert.ok(r.out.diag && !r.out.diag.running && r.out.diag.runs.gran.stats.ok === 2 && r.out.times.finalWaitH === 24, JSON.stringify(r.out.diag.runs));
   const sc = (u, k, pk) => store.scores.find((s) => s.userId === u && s.key === k && (!pk || s.periodKey === pk));
   const lalo = sc('u1', 'mensual'); const juan = sc('u2', 'mensual'); const cfg = R.normalize({ enabled: true });
@@ -185,11 +190,13 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
   // --- #128 lo APOSTADO sale de JUGAYGANA, jugador por jugador
   assert.ok(lalo.wagered === 1200000 && lalo.realShare === 0.75 && lalo.statAt && new Date(lalo.statUntil).getTime() === fixed.getTime(), 'apostado de royalty-statistics + proporción con los regalos LOCALES (150k / 200k): C1 — $20.000 con userId + $30.000 de un reembolso guardado SÓLO con username');
   assert.strictEqual(juan.realShare, 1, 'C1: los regalos de otro username no le restan a nadie más');
-  const q1 = jg.asked.find((x) => x.username === 'lalodj' && x.label === 'sorteo'); assert.ok(q1 && q1.jgId === 101 && q1.from.toISOString() === '2026-12-01T03:00:00.000Z' && q1.to.getTime() === fixed.getTime(), 'consulta: id de JUGAYGANA, desde el inicio del período (00:00 ART) hasta ahora');
+  const q1 = jg.asked.find((x) => x.username === 'lalodj' && x.label === 'sorteo' && x.to.getTime() === fixed.getTime());
+  assert.ok(jg.asked.some((x) => x.username === 'lalodj' && x.from.toISOString() === '2026-12-01T03:00:00.000Z' && x.to.toISOString() === '2026-12-15T02:59:59.000Z'), 'B4: primera lectura ⇒ antes se pide "hasta ayer 23:59:59 ART"');
+  assert.ok(lalo.cum['2026-12-14'] === 1200000 && lalo.cum['2026-12-15'] === 1200000, 'B4: lo jugado hasta ayer queda en el día de ayer: ' + JSON.stringify(lalo.cum)); assert.ok(q1 && q1.jgId === 101 && q1.from.toISOString() === '2026-12-01T03:00:00.000Z' && q1.to.getTime() === fixed.getTime(), 'consulta: id de JUGAYGANA, desde el inicio del período (00:00 ART) hasta ahora');
   { const c0 = jg.calls; await recalc(); assert.strictEqual(jg.calls, c0, 'leído hace menos de 45 min ⇒ no se vuelve a consultar'); }
   // tope por pasada y corte tras fallas seguidas (se prueba la función con un presupuesto chico)
   { const t0 = new Date('2026-12-01T03:00:00Z'), t1 = new Date('2026-12-15T15:00:00Z');
-    const P = (n, pre) => Array.from({ length: n }, (_, i) => ({ qk: 'x|' + (pre || 'p') + i, id: (pre || 'p') + i, username: (pre || 'p') + i, jugayganaUserId: pre === 'n' ? null : 900 + i, segs: null, segMax: null, start: t0, until: t1 }));
+    const P = (n, pre) => Array.from({ length: n }, (_, i) => ({ qk: 'x|' + (pre || 'p') + i, id: (pre || 'p') + i, username: (pre || 'p') + i, jugayganaUserId: pre === 'n' ? null : 900 + i, segs: null, segMax: null, statAt: t1, start: t0, until: t1 }));
     let bud = Object.assign(ctx._sorteoBudgetNew(), { left: 3 }); let c0 = jg.calls; let m3 = await ctx._sorteoStats(P(10), t1, bud, 'own'); assert.ok(m3.size === 3 && jg.calls === c0 + 3 && bud.left === 0 && [...m3.keys()].join() === 'x|p0,x|p1,x|p2' && [...m3.values()].every((x) => x.ok), 'tope por pasada: sólo los primeros (el resto, la próxima)');
     assert.ok(ctx._sorteoBudgetNew().left === 400, 'P4: tope conservador de 400 consultas por pasada');
     jg.down = true; bud = ctx._sorteoBudgetNew(); c0 = jg.calls; m3 = await ctx._sorteoStats(P(200), t1, bud, 'own'); jg.down = false;
@@ -199,7 +206,7 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
     assert.ok(!bud.down && bud.noId === 40 && bud.ok === 2 && bud.fail === 0 && jg.calls === c0 + 2 && m3.get('x|n0').noId === true && m3.get('x|p1').ok, 'P1: ' + JSON.stringify(bud));
     // tramos: 62 días = 2 consultas; el tramo cerrado queda guardado y la próxima vez es UNA
     const g0 = new Date('2026-12-01T03:00:00Z'), g1 = new Date('2027-01-20T15:00:00Z'); assert.strictEqual(ctx._sorteoSegs(g0, g1).length, 2); assert.strictEqual(ctx._sorteoSegs(t0, t1).length, 1);
-    const U1 = { id: 'u1', username: 'lalodj', jugayganaUserId: 101 };
+    const U1 = { id: 'u1', username: 'lalodj', jugayganaUserId: 101, statAt: new Date('2027-01-20T15:00:00Z') }; // leído hoy ⇒ sin la consulta "hasta ayer"
     c0 = jg.calls; const w1 = await ctx._sorteoWageredOf(U1, g0, g1, null, g1); assert.ok(w1.ok && w1.wagered === 2400000 && jg.calls === c0 + 2 && Object.keys(w1.segs).length === 1 && Object.keys(w1.segMax).length === 2, JSON.stringify(w1));
     c0 = jg.calls; const w2 = await ctx._sorteoWageredOf(U1, g0, g1, w1.segs, g1); assert.ok(w2.ok && w2.wagered === 2400000 && jg.calls === c0 + 1, 'tramo cerrado: no se vuelve a pedir');
     assert.strictEqual(ctx._sorteoStatCost(Object.assign({ segs: w1.segs }, U1), g0, g1, g1), 1); assert.strictEqual(ctx._sorteoStatCost(Object.assign({ segs: null }, U1, { jugayganaUserId: null }), g0, g1, g1), 3, 'costo = consultas que salen (tramos sin guardar + buscar el id)');
@@ -209,6 +216,25 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
     jg.zeroFor.add('lalodj'); const k0 = ctx._sorteoSegs(g0, g1)[0].k;
     const w5 = await ctx._sorteoWageredOf(U1, t0, t1, null, t1, null, null); assert.ok(w5.ok && w5.wagered === 0, 'un 0 de alguien que nunca tuvo apostado es válido (totales presentes, sin juego)');
     const w6 = await ctx._sorteoWageredOf(U1, g0, g1, null, g1, null, { [k0]: 1200000 }); jg.zeroFor.clear(); assert.ok(!w6.ok && /descartada/.test(w6.error) && !w6.segs, 'P2: 0 sobre un tramo que tenía $1.200.000 ⇒ fallida, no se guarda');
+    // M1 (#128c): una FALLA de la búsqueda del id no es "no tiene id": es una lectura fallida común (cuenta para el corte, no marca noJg)
+    const NOID = { id: 'zz', username: 'sinid', jugayganaUserId: null, statAt: t1 };
+    jg.lookupErr = true; const wE = await ctx._sorteoWageredOf(NOID, t0, t1, null, t1); assert.ok(!wE.ok && !wE.noId && /buscar el id/.test(wE.error), 'M1: ' + JSON.stringify(wE));
+    bud = ctx._sorteoBudgetNew(); m3 = await ctx._sorteoStats(P(40, 'n'), t1, bud, 'own'); jg.lookupErr = false; assert.ok(bud.down === true && bud.fail === 25 && bud.noId === 0 && m3.size === 25, 'M1: 25 búsquedas fallidas seguidas cortan la pasada (no son "sin id"): ' + JSON.stringify(bud));
+    const wF = await ctx._sorteoWageredOf({ id: 'u3', username: 'nuevito', jugayganaUserId: null, statAt: t1 }, t0, t1, null, t1); assert.ok(wF.ok && users[2].jugayganaUserId === 103 && users[2].jugayganaSyncStatus === 'linked', 'M1: id encontrado ⇒ se lee y queda guardado en el User'); delete users[2].jugayganaUserId; delete users[2].jugayganaSyncStatus; delete users[2].jugayganaUsername;
+    const wG = await ctx._sorteoWageredOf({ id: 'q1', username: 'casiigual', jugayganaUserId: null, statAt: t1 }, t0, t1, null, t1); assert.ok(!wG.ok && wG.noId === true, 'username que no coincide exacto = no está');
+    // B6: sin sesión en JUGAYGANA ⇒ se corta al PRIMER aviso (no un login por consulta)
+    jg.noSession = true; bud = ctx._sorteoBudgetNew(); c0 = jg.calls; m3 = await ctx._sorteoStats(P(50), t1, bud, 'own'); jg.noSession = false; assert.ok(bud.down === true && jg.calls === c0 + 1 && m3.size === 1, 'B6: sin sesión corta enseguida');
+    // B5: el lock del motor se renueva POR TIEMPO; si ya no es de esta instancia, la pasada se corta
+    { const f0 = fixed, lkBk = store.config.srtlock_tick; jg.onAsk = async () => { fixed = new RealDate(fixed.getTime() + 3 * 60000); };
+      store.config.srtlock_tick = { owner: 'yo', until: 1 }; bud = ctx._sorteoBudgetNew(); m3 = await ctx._sorteoStats(P(4), t1, bud, 'yo'); assert.ok(!bud.lost && m3.size === 4 && store.config.srtlock_tick.until > fixed.getTime(), 'B5: dueño ⇒ se renueva y sigue');
+      store.config.srtlock_tick = { owner: 'otra-instancia', until: 5 }; bud = ctx._sorteoBudgetNew(); m3 = await ctx._sorteoStats(P(4), t1, bud, 'yo'); assert.ok(bud.lost === true && m3.size === 1 && store.config.srtlock_tick.until === 5 && store.config.srtlock_tick.owner === 'otra-instancia', 'B5: el lock es de otro ⇒ se corta y NO se lo pisa');
+      jg.onAsk = null; fixed = f0; store.config.srtlock_tick = lkBk; }
+    // B4: última lectura buena de un día ART anterior ⇒ primero "hasta ayer 23:59:59 ART" (una consulta más) y eso va al día de ayer
+    { const U2 = { id: 'u1', username: 'lalodj', jugayganaUserId: 101, statAt: new Date('2026-12-12T15:00:00Z') }; const yE = '2026-12-15T02:59:59.000Z';
+      assert.strictEqual(ctx._sorteoYesterdayEnd(t0, t1).toISOString(), yE); assert.strictEqual(ctx._sorteoYesterdayEnd(t0, new Date('2026-12-01T10:00:00Z')), null, 'el primer día del período no hay "ayer"');
+      jg.bets = (u, from, to) => (to.toISOString() === yE ? 300000 : 500000); c0 = jg.calls; const wY = await ctx._sorteoWageredOf(U2, t0, t1, null, t1); assert.ok(wY.ok && wY.wagered === 500000 && wY.yKey === '2026-12-14' && wY.wageredY === 300000 && jg.calls === c0 + 2, 'B4: ' + JSON.stringify(wY));
+      assert.strictEqual(ctx._sorteoStatCost(U2, t0, t1, t1), 2, 'la consulta extra cuenta en el tope');
+      c0 = jg.calls; const wT = await ctx._sorteoWageredOf(Object.assign({}, U2, { statAt: new Date('2026-12-15T04:00:00Z') }), t0, t1, null, t1); jg.bets = null; assert.ok(wT.ok && !wT.yKey && jg.calls === c0 + 1, 'leído hoy (ART) ⇒ una sola consulta'); }
     // C2 / P4: UNA cola global — anotados primero, cada grupo por "hace más que no se intenta", con parte del tope reservada al resto.
     const Q = (slot, n, o) => Array.from({ length: n }, (_, i) => Object.assign({ qk: slot + '|' + i, slot, joined: false, touch: 1000 + i, cost: 1 }, o || {}));
     let pk = ctx._sorteoQueuePick(Q('mensual:prev', 600).concat(Q('mensual', 600), Q('gran', 600)), 400); const cnt = (l, sl) => l.filter((x) => x.slot === sl).length;
@@ -434,9 +460,10 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
       r = await call('POST /api/admin/sorteos/:key/pay', payReq); assert.ok(r.status === 409 && r.out.code === 'PRIZE_BLOCKED' && jg.creditCalls === cx && D().sending[uid] && D().blocked[uid], 'P5: pagar con un envío reciente a medias BLOQUEA, no manda');
       r = await resolve(payReq, false); assert.strictEqual(r.status, 409, 'bloqueado, pero el envío sigue siendo reciente'); at('2027-01-04T05:40:00Z'); r = await resolve(payReq, false); assert.ok(r.out.cleared, 'pasados los 20 min se puede liberar'); }
     // P6: `success:false` SIN `ambiguous` pero con un error que no es un rechazo explícito (texto libre de la plataforma, timeout…) ⇒ VERIFICAR
-    for (const mode of ['biz', 'net']) { const cx = jg.creditCalls, ax = store.alerts.length; jg.credit = [mode]; r = await call('POST /api/admin/sorteos/:key/pay', payReq);
+    for (const mode of ['biz', 'net', 'sessAfterHtml']) { /* B3: "sesión inválida" después de un intento sin respuesta clara NO es limpio */ const cx = jg.creditCalls, ax = store.alerts.length; jg.credit = [mode]; r = await call('POST /api/admin/sorteos/:key/pay', payReq);
       assert.ok(r.status === 409 && r.out.code === 'PRIZE_BLOCKED' && jg.creditCalls === cx + 1 && D().blocked[uid] && D().sending[uid] && !(D().credited || {})[uid] && D().payErr[uid].verify === true && store.alerts.length === ax + 1, 'P6 (' + mode + '): error no explícito ⇒ bloqueado + alerta, no "se puede reintentar": ' + JSON.stringify(r.out));
       r = await call('POST /api/admin/sorteos/:key/pay', payReq); assert.ok(r.status === 409 && jg.creditCalls === cx + 1); at(new RealDate(fixed.getTime() + 21 * 60000).toISOString()); r = await resolve(payReq, false); assert.ok(r.out.cleared); }
+    assert.ok(!ctx._sorteoCleanReject('Sesión inválida en JUGAYGANA', { hadAmbiguousAttempt: true }) && !ctx._sorteoCleanReject('No se pudo renovar la sesión', { hadAmbiguousAttempt: true }) && ctx._sorteoCleanReject('No se pudo renovar la sesión', {}), 'B3');
     assert.ok(ctx._sorteoCleanReject('Sesión inválida en JUGAYGANA') && ctx._sorteoCleanReject('Usuario no encontrado') && !ctx._sorteoCleanReject('JUGAYGANA respondió HTML/Cloudflare') && !ctx._sorteoCleanReject('socket hang up') && !ctx._sorteoCleanReject({ code: 1 }) && !ctx._sorteoCleanReject(''));
     // C5: `credited` no "matchea" porque YA estaba escrito ⇒ se relee y se sigue (Transaction + pagado), sin bloquear ni mandar de nuevo
     { const ru0 = Config.collection.updateOne; Config.collection.updateOne = async (f, u, o) => { if (u.$set && Object.keys(u.$set).some((k) => k.includes('.credited.'))) { await ru0({ key: f.key }, u, o); return { matchedCount: 0 }; } return ru0(f, u, o); };
@@ -450,6 +477,8 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
     assert.ok(r.status === 502 && r.out.code === 'PRIZE_BLOCKED' && r.out.credited === true && store.credits.length === cr0 + 1 && D().sending[uid] && !(D().credited || {})[uid] && !D().paid, JSON.stringify(r.out));
     const c1 = jg.creditCalls; r = await call('POST /api/admin/sorteos/:key/pay', payReq); assert.ok(r.status === 409 && r.out.code === 'PRIZE_BLOCKED' && jg.creditCalls === c1 && store.credits.length === cr0 + 1, 'acreditado sin anotar ⇒ el próximo intento bloquea, no paga de nuevo');
     r = await resolve(payReq, false); assert.ok(r.status === 409 && r.out.code === 'SENDING_FRESH', 'recién mandado: "no entró" no se puede todavía; "ya entró" sí');
+    // B1: el bloqueo SABE que la plata entró ⇒ "no entró" queda prohibido para siempre (también pasados los 20 min)
+    assert.strictEqual(D().blocked[uid].entered, true); at(new RealDate(fixed.getTime() + 25 * 60000).toISOString()); r = await resolve(payReq, false); assert.ok(r.status === 400 && r.out.code === 'PRIZE_ENTERED' && D().blocked[uid] && D().sending[uid], 'B1: ' + JSON.stringify(r.out));
     r = await resolve(payReq, true); assert.ok(r.out.success && r.out.paid.resolved === 'entered' && jg.creditCalls === c1 && store.txs.some((t) => t.id === 'srt-' + ref) && !(D().sending || {})[uid] && !(D().blocked || {})[uid]);
     // si la base no deja anotar `sending`, no se manda nada (503)
     delete D().paid; delete D().credited; const ru2 = Config.collection.updateOne; Config.collection.updateOne = async (f, u, o) => { if (u.$set && Object.keys(u.$set).some((k) => k.includes('.sending.'))) throw new Error('base caída'); return ru2(f, u, o); };
@@ -457,7 +486,17 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
     D().credited = { [uid]: { at: 'x', amount: 50000, ref } }; r = await call('POST /api/admin/sorteos/:key/pay', payReq); assert.ok(r.out.success && jg.creditCalls === c1);
     // cuenta bloqueada: no se acredita
     delete M().paid; delete M().credited; users[0].isBlocked = true; r = await call('POST /api/admin/sorteos/:key/pay', midReq); users[0].isBlocked = false; assert.ok(r.status === 400 && /bloqueada/.test(r.out.error) && jg.creditCalls === c1);
-    M().credited = { [mu]: { at: 'x', amount: 200000, resolved: 'entered' } }; r = await call('POST /api/admin/sorteos/:key/pay', midReq); assert.ok(r.out.success && jg.creditCalls === c1); }
+    M().credited = { [mu]: { at: 'x', amount: 200000, resolved: 'entered' } }; r = await call('POST /api/admin/sorteos/:key/pay', midReq); assert.ok(r.out.success && jg.creditCalls === c1);
+    // B2: pago EN VUELO — el lock tiene latido (se renueva sólo si sigue siendo del dueño) y `pay-resolve` recibe 409 mientras tanto
+    delete D().paid; delete D().credited; store.txs = store.txs.filter((t) => t.id !== 'srt-' + ref); const lk = ctx._sorteoLockKey('pay-' + ref); let inflight = null;
+    jg.onCredit = async () => { const beat = timers.filter((t) => t.on && t.ms === 120000); const r1 = await resolve(payReq, true); const r2 = await resolve(payReq, false);
+      const own = store.config[lk].owner; store.config[lk].until = 7; await beat[0].f(); await new Promise((res) => setImmediate(res)); const renewed = store.config[lk].until;
+      store.config[lk].owner = 'otro-pedido'; store.config[lk].until = 9; await beat[0].f(); await new Promise((res) => setImmediate(res)); const stolen = store.config[lk].until !== 9 || store.config[lk].owner !== 'otro-pedido'; store.config[lk].owner = own;
+      inflight = { beats: beat.length, s1: r1.status, s2: r2.status, renewed, stolen, paid: !!(D().paid || {})[uid], sending: !!(D().sending || {})[uid] }; };
+    jg.credit = ['ok']; r = await call('POST /api/admin/sorteos/:key/pay', payReq); jg.onCredit = null;
+    assert.ok(inflight && inflight.beats === 1 && inflight.s1 === 409 && inflight.s2 === 409 && inflight.sending && !inflight.paid, 'B2: con el envío vivo nadie puede resolver: ' + JSON.stringify(inflight));
+    assert.ok(inflight.renewed > fixed.getTime() && inflight.stolen === false, 'B2: el latido renueva el lock propio y nunca pisa uno ajeno: ' + JSON.stringify(inflight));
+    assert.ok(r.out.success && D().paid[uid] && !timers.some((t) => t.on && t.ms === 120000) && !(lk in store.config), 'B2: al terminar se corta el latido y se borra el lock'); }
   assert.ok(!Object.keys(store.config).some((k) => k.startsWith('srtlock_pay')), 'locks de pago borrados');
   console.log('✔ intento a medias ⇒ bloqueo · envío reciente no se libera (P5) · error no explícito ⇒ VERIFICAR (P6) · acreditado sin poder anotarlo ⇒ bloqueo + alerta → "ya entró" (C5) · sin anotar `sending` no se manda · cuenta bloqueada no cobra');
   // --- multicuenta por banco: mismo titular (nombre o CUIT) en dos cuentas ⇒ afuera; nuestro titular no cuenta; un estado sin identidad no cuenta
@@ -519,6 +558,9 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
     resp = { status: 200, data: { totals: { ARS: { total_bets: 100, total_wins: 0, total_ggr: 100 } }, providers: [] } }; const i0 = logs.info; const nw = await mod.exports.getUserNetwinForDateRange('lalodj', 101, d0, d1, 'x'); assert.ok(nw.success && nw.totalGgr === 1 && logs.info > i0, 'el netwin de reembolsos/referidos sigue igual (con sus logs)'); }
   console.log('✔ #128b servicio: getUserWageredForDateRange estricta (sin totales = fallida) y sin logs info · netwin intacto · huella tardía corre la semilla (C4)');
   flags.sorteos = false; r = await call('GET /api/sorteos'); assert.ok(r.out.off); r = await call('POST /api/admin/sorteos/:key/pay', payReq); assert.strictEqual(r.status, 404); r = await call('POST /api/admin/sorteos/:key/pay-resolve', payReq); assert.strictEqual(r.status, 404);
+  assert.ok(/"metadata\.source":\{"\$ne":"sorteo_prize"\}/.test(JSON.stringify(store.giftPipe)), 'B6: el premio de un sorteo no cuenta como regalo en la proporción');
+  r = await call('GET /api/admin/sorteos/diag'); assert.strictEqual(r.status, 404, 'diag liviano: también detrás del interruptor'); flags.sorteos = true; r = await call('GET /api/admin/sorteos/diag'); assert.ok(r.out.diag && r.out.diag.runs && !r.out.sorteos); flags.sorteos = false;
+  console.log('✔ #128c: búsqueda del id tri-estado (M1) · ENTRÓ no se libera (B1) · latido del pago (B2) · sesión inválida tras intento dudoso (B3) · "hasta ayer" (B4) · lock por tiempo (B5) · sin sesión corta, premio ≠ regalo, diag liviano (B6)');
   console.log('✔ JUGAYGANA caída: puntajes intactos · apagar de nuevo: off');
   console.log('SERVER OK');
 })().catch((e) => { console.error('❌', e.stack || e.message); process.exit(1); });

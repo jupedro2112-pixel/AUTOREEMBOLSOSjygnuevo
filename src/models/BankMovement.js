@@ -94,5 +94,8 @@ const bankMovementSchema = new mongoose.Schema({
 bankMovementSchema.index({ direction: 1, matchStatus: 1, amount: 1, createdAt: -1 });
 // #128 (#271c) Sorteos: multicuenta por banco (movimientos de un grupo de clientes).
 bankMovementSchema.index({ matchedUserId: 1, matchStatus: 1 });
+// #128c Sorteos: la segunda consulta de multicuenta busca por CUIT / nombre de origen (`fromKey` ya tiene índice).
+bankMovementSchema.index({ fromCUIT: 1 });
+bankMovementSchema.index({ fromName: 1 });
 
 module.exports = mongoose.models['BankMovement'] || mongoose.model('BankMovement', bankMovementSchema);

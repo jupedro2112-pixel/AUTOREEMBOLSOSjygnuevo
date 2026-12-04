@@ -976,13 +976,17 @@ async function creditUserBalanceVerified(username, amount, jugayganaUserId = nul
   // sin respuesta queda ambiguo (alerta) — es el caso raro, no el común.
   if (before === null) console.warn(`⚠️ creditUserBalanceVerified(${username}, $${amount}): sin saldo previo (ShowUsers no responde) — se envía igual`);
   let lastError = 'desconocido';
+  // #128c: campo ADITIVO para quien quiera ser más estricto (sorteos). `hadAmbiguousAttempt:true` sólo aparece en el resultado cuando
+  // algún intento de ESTA llamada no tuvo respuesta clara (HTML / timeout / formato raro), aunque después se haya verificado por saldo
+  // que no entró. Si no hubo ninguno, el resultado es idéntico al de siempre. No cambia success / ambiguous / error.
+  let hadAmbiguous = false; const _amb = () => (hadAmbiguous ? { hadAmbiguousAttempt: true } : {});
 
   for (let attempt = 1; attempt <= 3; attempt++) {
     // La sesión pudo invalidarse en el intento anterior → renovarla ANTES de enviar
     // (si no se puede, no se envió nada en este intento: fallo limpio).
     if (!SESSION_TOKEN) {
       const renewed = await ensureSession();
-      if (!renewed) return { success: false, error: 'No se pudo renovar la sesión' };
+      if (!renewed) return { success: false, error: 'No se pudo renovar la sesión', ..._amb() };
     }
     let outcome = 'fail'; // 'fail' = la API dijo que no (reintento seguro) | 'ambiguous'
     let minStable = 2;
@@ -1027,6 +1031,7 @@ async function creditUserBalanceVerified(username, amount, jugayganaUserId = nul
     }
 
     if (outcome === 'ambiguous') {
+      hadAmbiguous = true;
       const v = await _verifyMoneyByBalance(username, before, Number(amount), `crédito $${amount}`, minStable);
       if (v === 'confirmed') return { success: true, data: { verifiedByBalance: true }, verifiedByBalance: true };
       if (v === 'unknown') {
@@ -1044,7 +1049,7 @@ async function creditUserBalanceVerified(username, amount, jugayganaUserId = nul
   }
 
   console.error(`❌ creditUserBalanceVerified(${username}, $${amount}) AGOTÓ 3 intentos. Último error: ${lastError}`);
-  return { success: false, error: lastError };
+  return { success: false, error: lastError, ..._amb() };
 }
 
 // ============================================

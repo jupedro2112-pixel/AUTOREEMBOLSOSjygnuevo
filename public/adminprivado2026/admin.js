@@ -15779,10 +15779,12 @@ let _srtPollT = null;
 function _srtPoll(i) {
     clearTimeout(_srtPollT);
     _srtPollT = setTimeout(async () => {
-        if (!document.getElementById('srtAdmin')) return;
-        await loadSorteos(); const running = !!(_srtData && _srtData.diag && _srtData.diag.running);
+        const sec = document.getElementById('sorteosSection'); if (!document.getElementById('srtAdmin') || !sec || sec.offsetParent === null) return; // #128c: salió de la sección ⇒ deja de consultar
+        let running = false; // #128c: sólo el diagnóstico (liviano); la sección entera se recarga UNA vez, al terminar
+        try { const r = await authFetch('/api/admin/sorteos/diag'); const j = await r.json(); if (r.ok && j.diag && _srtData) { _srtData.diag = j.diag; running = !!j.diag.running; _srtRender(); } } catch (_) {}
         if (running && i < 200) return _srtPoll(i + 1);
         if (i < 1 && !running) return _srtPoll(i + 1); // la pasada puede tardar un instante en arrancar
+        await loadSorteos(); running = !!(_srtData && _srtData.diag && _srtData.diag.running);
         const dg = (_srtData && _srtData.diag) || {}; showToast(running ? 'El recálculo sigue corriendo: recargá la sección en unos minutos.' : (dg.lastError ? '⚠️ Recálculo con errores: ' + dg.lastError : '✅ Puntos recalculados'), running ? 'info' : (dg.lastError ? 'error' : 'success'));
     }, i ? 6000 : 2500);
 }
@@ -15819,6 +15821,7 @@ function _srtPayCell(d, userId, kind, pk, date) {
     if (p) return '<span style="color:var(--p-green,#16a34a);font-weight:800" title="' + escapeHtml('premio ' + p.ref) + '">✅ acreditado</span> <small style="color:#888">' + when(p.at) + ' · ' + escapeHtml(p.by || '') + (p.resolved ? ' · resuelto a mano ("ya entró")' : '') + '</small>';
     if (!(_srtData && _srtData.canEdit)) return '<small style="color:#888">' + (blk && !cr ? '🛑 bloqueado: lo resuelve el admin general' : 'pendiente (lo acredita el admin general)') + '</small>';
     const args = '\'' + kind + '\',\'' + escapeHtml(pk) + '\',\'' + escapeHtml(date || '') + '\',\'' + escapeHtml(userId) + '\'';
+    if (blk && !cr && blk.entered) return '<div style="border:1px solid #fbbf24;border-radius:8px;padding:.4rem .5rem;max-width:420px"><b style="color:#fbbf24">💰 ENTRÓ — falta anotarlo</b> <small style="color:#888">' + when(blk.at) + '</small><div style="font-size:.8rem;color:#fde68a;margin:.2rem 0">JUGAYGANA confirmó que el premio entró, pero no se pudo anotar en la app. NO se vuelve a acreditar.</div><button class="btn btn-secondary btn-small" onclick="sorteosPayResolve(' + args + ', true, this)">✅ Ya entró (anotarlo)</button></div>';
     if (blk && !cr) return '<div style="border:1px solid #f87171;border-radius:8px;padding:.4rem .5rem;max-width:420px"><b style="color:#f87171">🛑 VERIFICAR en JUGAYGANA</b> <small style="color:#888">' + when(blk.at) + '</small><div style="font-size:.8rem;color:#fca5a5;margin:.2rem 0" title="' + escapeHtml(blk.error || '') + '">No se sabe si el premio entró (' + escapeHtml(String(blk.error || '').slice(0, 90)) + '). No se puede volver a acreditar hasta resolverlo.</div>' +
         '<button class="btn btn-secondary btn-small" onclick="sorteosPayResolve(' + args + ', true, this)">✅ Ya entró</button> <button class="btn btn-secondary btn-small" onclick="sorteosPayResolve(' + args + ', false, this)">↩️ No entró</button></div>';
     return '<button class="btn btn-primary btn-small" onclick="sorteosPay(' + args + ', this)">💸 ' + (cr ? 'Terminar de registrar' : 'Acreditar') + '</button>' + (cr ? ' <small style="color:#fbbf24">la plata ya entró (' + when(cr.at) + '): falta registrarlo — no se manda de nuevo</small>' : (er ? ' <small style="color:#f87171" title="' + escapeHtml(er.error || '') + '">falló: ' + escapeHtml(String(er.error || '').slice(0, 60)) + ' · no se mandó nada: se puede reintentar</small>' : ''));

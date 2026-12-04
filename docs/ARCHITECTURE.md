@@ -966,6 +966,13 @@ Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`%
     habría que leer, con su costo), 2) `_sorteoQueuePick` + `_sorteoStats` (primero los ANOTADOS, después el resto —con
     `SORTEO_STATS_REST_SHARE`=15% del tope reservado—, cada grupo por "hace más que no se INTENTA" = `max(statAt, statTryAt)`), 3)
     `_sorteoScoreOne` de cada uno con lo leído. Ningún sorteo se queda sin lecturas porque otro tenga más jugadores.
+  - **Día de lo jugado (#128c):** si la última lectura buena es de un día ART anterior (o nunca hubo), `_sorteoWageredOf` pide primero
+    `[inicio, ayer 23:59:59 ART]` (`_sorteoYesterdayEnd`, una consulta más, contada en el costo) y eso va a `cum[ayer]`; después `[inicio,
+    ahora]` a `cum[hoy]`. Varios días sin leer se juntan en ayer.
+  - **Id de JUGAYGANA faltante (#128c):** `_sorteoResolveJgId` usa `jugaygana.lookupUserOrError` (tri-estado): sólo `not_found` es `noJg`;
+    una falla de la búsqueda es lectura fallida común. El id encontrado se guarda en el User.
+  - **Locks por tiempo (#128c):** el del motor se renueva cada `SORTEO_RENEW_EVERY_MS`=2 min dentro de `_sorteoStats`; si falla
+    (`budget.lost`) la pasada se corta sin puntuar. "No hay sesión válida" corta la pasada al primer aviso.
   - No se lee a: quien se intentó hace < 45 min; quien ya tiene la lectura FINAL de un período cerrado; quien no tiene id de JUGAYGANA
     (`noJg`, se vuelve a buscar cada `SORTEO_NOID_RETRY_MS`=24 h y NO cuenta como "plataforma caída"); quien falló 3 veces seguidas
     (`statFails`, cada `SORTEO_FAIL_BACKOFF_MS`=6 h). Todo intento fallido anota `statTryAt` ⇒ pasa al final de la cola.
@@ -976,7 +983,7 @@ Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`%
   - **Lectura FINAL** de un período cerrado (`_sorteoIsFinal`): cubre hasta el fin del período Y se tomó ≥ `SORTEO_FINAL_AFTER_H`=3 h
     después del cierre (lo jugado tarda en figurar). Antes de eso el período cerrado ni se consulta.
   - REGALOS para la proporción "los bonos no suman" (`realShare = cargas / (cargas + regalos)`): Transaction locales del período
-    (`SORTEO_GIFT_MATCH`: `bonus`, `refund`, `fire_reward` y "cargas" con source de regalo). ⚠️ Los reembolsos (diario/semanal/mensual) y
+    (`SORTEO_GIFT_MATCH`: `bonus`, `refund`, `fire_reward` y "cargas" con source de regalo; NO el premio de un sorteo, `sorteo_prize`). ⚠️ Los reembolsos (diario/semanal/mensual) y
     `/api/admin/bonus` se guardan SIN `userId` (sólo `username`): el agregado agrupa por los dos y suma por id + por username (minúsculas).
     Cargas reales (`SORTEO_REAL_DEP`): todas las que crea este repo llevan `userId` (verificado #128b).
   - `joined` en `SorteoScore`: en un período EN CURSO sólo se escribe cuando es verdadero (los anotados se leen DESPUÉS de las consultas a
@@ -1010,16 +1017,18 @@ Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`%
 - **Premios en plata** (SORTEO EXTRA y quincenales): SOLO desde el panel, admin general, `POST /api/admin/sorteos/:key/pay`
   `{kind:'extra'|'mid', periodKey, date?, userId}`. JUGAYGANA no tiene reference idempotente ni rollover: la garantía de UN pago es local.
   Marcas por cliente dentro del acta (`value.<llave>.<marca>.<userId>`):
-  1. lock `pay-<ref>` (15 min; se borra al terminar) y premio sin `paid` / `blocked`;
+  1. lock `pay-<ref>` (15 min, con LATIDO: se renueva cada 2 min mientras el pedido vive, sólo por su dueño; se borra al terminar) y
+     premio sin `paid` / `blocked`;
   2. `sending` — escrita CONDICIONAL antes de mandar (sigue siendo el ganador y no hay `sending` / `credited` / `paid` / `blocked`). Si no
      se puede escribir, no se manda nada (503 / 409);
   3. `jugaygana.creditUserBalanceVerified(username, monto, jugayganaUserId)`:
      - rechazo LIMPIO = SÓLO los errores de `SORTEO_CLEAN_REJECTS` (sin sesión / no se pudo renovar / usuario no encontrado / sesión
-       inválida: se sabe que no se procesó) ⇒ se quita `sending`, `payErr`, 502 "no se mandó nada" (se reintenta a mano);
+       inválida: se sabe que no se procesó) Y sin `hadAmbiguousAttempt` (campo aditivo de `creditUserBalanceVerified`: algún intento
+       de esa llamada no tuvo respuesta clara) ⇒ se quita `sending`, `payErr`, 502 "no se mandó nada" (se reintenta a mano);
      - `ambiguous`, excepción o CUALQUIER otro `success:false` (#128b: la función sólo devuelve un texto y no se puede distinguir un
        rechazo de negocio de un HTML / timeout) ⇒ `blocked` + `payErr` (`verify:true`, "VERIFICAR…") + `_alertMoneyAmbiguous`; SIN `credited`; 409 `PRIZE_BLOCKED`;
      - éxito ⇒ `credited` enseguida (y se quita `sending`). Si no "matchea" se relee: ya estaba ⇒ sigue; si no se pudo escribir ⇒
-       `blocked` + `_alertMoneyAmbiguous` ("SÍ se acreditó…", se resuelve con "ya entró"); `sending` queda y bloquea igual;
+       `blocked` con `entered:true` + `_alertMoneyAmbiguous` ("SÍ se acreditó…"; sólo se puede resolver con "ya entró": `PRIZE_ENTERED`); `sending` queda y bloquea igual;
   4. Transaction `type:'bonus'`, id FIJO `srt-<ref>`, `metadata.source:'sorteo_prize'` (E11000 = ya existe);
   5. `paid` condicional (sigue siendo el ganador y no estaba pagado) ⇒ aviso `/sys_sorteo_paid` al cliente.
   Un intento con `credited` salta directo al paso 4 (no llama a JUGAYGANA). Un intento que encuentra `sending` sin resultado (el proceso
@@ -1033,7 +1042,7 @@ Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`%
   notificaciones, celular VERIFICADO `phoneVerified`, una carga, cuenta con 7 días; "unirse a la Comunidad" —apagado de fábrica— lo declara el cliente
   y usa el link `Config['communityConfig'].channelUrl` de la sección Comunidad: sin link no se pide, `_sorteosCfgApp`), `GET
   /api/sorteos/img/:id`. Panel (`adminMiddleware`; editar / sortear / acreditar / resolver / aviso = rol `admin`): `GET|PUT
-  /api/admin/sorteos`, `POST …/prize-image`, `…/recalc`, `GET …/:key/tickets`, `POST …/:key/draw/:step`, `…/:key/draw-extra`,
+  /api/admin/sorteos`, `POST …/prize-image`, `…/recalc`, `GET …/diag` (liviano, para el refresco del panel), `GET …/:key/tickets`, `POST …/:key/draw/:step`, `…/:key/draw-extra`,
   `…/:key/pay`, `…/:key/pay-resolve`, `…/:key/reactivate`, `…/explain`, `GET …/stats`, `POST …/nudge/run`.
 - **Aviso semanal** (`_sorteoNudgeTick`, cada 10 min; lunes ART 12 h y 19 h, `/sys_sorteo_nudge`): a quien cargó en 30 días y no se anotó
   al mensual, como LOTE sin regalo por `_createNotifBatchFromBody` (`giftType:'none'`, `dailyCap:1`, `monthlyCap` del Centro de avisos,

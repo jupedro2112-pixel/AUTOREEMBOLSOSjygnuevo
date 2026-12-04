@@ -8,6 +8,32 @@
 
 ## Sesión 2026-12-04
 
+### 128c. Segunda auditoría de SORTEOS (#128b): id tri-estado, premio que "ENTRÓ", latido del pago, "hasta ayer" — admin-sw v54
+- **Por qué:** segunda revisión independiente (commit 3ddfecd). Nada grave; se verificó y corrigió cada punto. Todo sigue APAGADO.
+- **M1 — buscar el id.** `resolveJugayganaUserId` (`getUserInfo`) devuelve null tanto para "no existe" como para HTML / timeout: una
+  falla marcaba `noJg` (24 h sin leer, fuera del corte y de la espera de la huella). Los sorteos ahora usan
+  `jugaygana.lookupUserOrError` (`_sorteoResolveJgId`): sólo `not_found` (o un username que no coincide exacto) es "sin id"; `error` es
+  una lectura fallida común. El id encontrado se guarda en el User como lo hace `jugayganaUserLinkService`.
+- **B1 — "ENTRÓ".** Crédito confirmado pero `credited` sin escribir ⇒ el bloqueo guarda `blocked.<uid>.entered = true` y `pay-resolve`
+  rechaza "no entró" para siempre (400 `PRIZE_ENTERED`). Panel: "💰 ENTRÓ — falta anotarlo", sin botón "No entró".
+- **B2 — latido del pago.** Mientras el pedido de pago sigue vivo, el lock `pay-<ref>` se renueva cada 2 min (sólo si sigue siendo del
+  dueño); `pay-resolve` toma el mismo lock ⇒ 409. Se corta en el `finally`.
+- **B3 — rechazo "limpio".** `creditUserBalanceVerified` suma un campo ADITIVO `hadAmbiguousAttempt:true` (sólo cuando algún intento de
+  esa llamada no tuvo respuesta clara; si no, el resultado es idéntico). En sorteos un rechazo es limpio sólo si es uno de los errores
+  explícitos Y ese campo no está. Revisados los 7 llamadores: ninguno copia ni compara el resultado entero.
+- **B4 — día de lo jugado.** Si la última lectura buena es de un día ART anterior (o nunca hubo), primero se pide "hasta ayer 23:59:59
+  ART" (una consulta más, contada en el tope) y esa diferencia va al día de ayer; después "hasta ahora". Varios días sin leer siguen
+  juntándose en ayer (recortado por el techo): las Bases lo dicen.
+- **B5 — lock del motor** renovado por tiempo (cada 2 min); si la renovación falla (otra instancia lo tomó) la pasada se corta SIN puntuar.
+- **B6:** "No hay sesión válida" corta la pasada al primer aviso · índices `BankMovement.fromCUIT` y `fromName` · el panel refresca con
+  `GET /api/admin/sorteos/diag` (liviano) y deja de consultar al salir de la sección · el PREMIO de un sorteo (`metadata.source:
+  'sorteo_prize'`) ya no cuenta como regalo en `SORTEO_GIFT_MATCH`.
+- **Decidido NO hacer:** una consulta por día en B4 (se pidió simple: una sola "hasta ayer"); test del cambio de `jugaygana.js` contra
+  la función real (necesita axios; se cubre del lado de sorteos con el campo simulado).
+- **Sin verificar:** Mongo / JUGAYGANA reales; que `royalty-statistics` corte bien un rango que termina a las 23:59:59 ART (misma
+  convención de epoch que ya usa el netwin); si falla también la escritura del bloqueo (base caída) `entered` no queda guardado y sólo
+  protege la alerta + `sending`; la primera pasada después de este cambio cuesta el doble por jugador (lectura "hasta ayer").
+
 ### 128b. Correcciones de la auditoría de SORTEOS (#128): motor de puntos, cierre y pago — PWA v67 · admin-sw v53
 - **Por qué:** auditoría independiente del #128 (commit 6d72dd8). No encontró camino de pago doble, pero sí defectos en el motor de
   puntos. Se verificó cada uno contra el código y se corrigió. Sigue todo APAGADO de fábrica (`featureFlags.sorteos`).

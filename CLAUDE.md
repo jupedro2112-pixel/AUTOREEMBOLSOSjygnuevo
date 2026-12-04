@@ -129,10 +129,11 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   `Config['sorteodraws']` se escribe POR CAMPO y condicional, nunca el objeto entero. **Premios en plata SOLO por
   `POST /api/admin/sorteos/:key/pay`** (`jugaygana.creditUserBalanceVerified`; acá no hay reference idempotente ni rollover): pago en pasos
   `sending` (antes de mandar) → `credited` → Transaction `srt-<ref>` → `paid`. Un resultado ambiguo / excepción / intento a medias / error que no sea un rechazo explícito
-  (`SORTEO_CLEAN_REJECTS`) deja el
+  (`SORTEO_CLEAN_REJECTS` y sin `hadAmbiguousAttempt`) deja el
   premio `blocked` (+ `payErr` VERIFICAR + `_alertMoneyAmbiguous`) y SOLO el admin general lo destraba con `…/pay-resolve` ("ya entró" /
   "no entró"). No agregar reintentos automáticos, no marcar `credited` sin confirmación, no soltar `sending` salvo rechazo limpio, no permitir
-  "no entró" antes de 20 min del envío (`SORTEO_SENDING_FRESH_MS`). Detalle en
+  "no entró" antes de 20 min del envío (`SORTEO_SENDING_FRESH_MS`) ni nunca con `blocked.entered`, no quitar el latido del lock del pago.
+  Un id de JUGAYGANA faltante se busca con `jugaygana.lookupUserOrError` (no `resolveJugayganaUserId`: confunde "falló" con "no existe"). Detalle en
   `docs/ARCHITECTURE.md` §13. Tests: `node scripts/test-sorteos-{rules,server,front}.js`.
 - **Multi-instancia (AWS EB):** los crons son `setInterval` en CADA instancia; su
   idempotencia depende de índices únicos (EncuestaFire.slotKey, InactividadFire.fireKey,
