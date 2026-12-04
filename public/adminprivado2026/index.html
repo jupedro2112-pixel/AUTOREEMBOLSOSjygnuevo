@@ -156,6 +156,10 @@
                     <span>📽️</span>
                     <span>Historias</span>
                 </a>
+                <a href="#" class="nav-item" data-section="sorteos" data-feature="sorteos" style="display:none" title="Sorteos mensual y Gran Sorteo (ranking, tickets, sorteo verificable, premios); se prende en COMANDOS → Funciones">
+                    <span>🏆</span>
+                    <span>Sorteos</span>
+                </a>
                 <a href="#" class="nav-item" data-section="reviews">
                     <span>⭐</span>
                     <span>Reseñas</span>
@@ -333,6 +337,9 @@
                                 </button>
                                 <button id="btnCommunity" class="action-btn" title="Derivar a Comunidad" style="display:none;background:#16a34a;color:#fff;">
                                     <span class="icon icon-users"></span> Derivar a Comunidad
+                                </button>
+                                <button id="btnSorteoExplain" class="action-btn" onclick="sorteoExplainFromChat()" title="Le manda al cliente la explicación de los sorteos (desde la config de Sorteos) con un botón para anotarse. Texto editable en COMANDOS → /sys_sorteo_explain." style="display:none;background:#6d28d9;color:#fff">
+                                    🏆 Explicación del sorteo
                                 </button>
                                 <button id="btnBlock" class="action-btn block" title="Bloquear usuario" style="display:none;background:#dc3545;color:#fff">
                                     <span class="icon icon-ban"></span> Bloquear
@@ -2378,6 +2385,19 @@
                  Vemos quién ganó qué, totales diarios, y reintentar
                  créditos que fallaron.
                  ============================================ -->
+            <!-- #128 SORTEOS (réplica #271 de BUFFALOGIROX, adaptada a JUGAYGANA): config, fotos de premios, ranking, anotados, tickets,
+                 sorteo (huella/semilla), SORTEO EXTRA con acreditación en pasos, aviso semanal y "¿Sirve?". Sólo con la función prendida. -->
+            <section id="sorteosSection" class="section">
+                <div class="panel-header">
+                    <h2>🏆 Sorteos</h2>
+                    <button class="refresh-btn" onclick="loadSorteos()" title="Refrescar">🔄</button>
+                </div>
+                <div style="background:rgba(212,175,55,0.06);border:1px solid rgba(212,175,55,0.30);border-radius:10px;padding:12px;margin-bottom:14px;">
+                    <p style="margin:0;color:#bbb;font-size:11.5px;line-height:1.6;">Dos sorteos: <strong style="color:#fff;">mensual</strong> y <strong style="color:#fff;">Gran Sorteo</strong>. El 1° premio sale por <strong style="color:#fff;">tickets</strong> (sorteo verificable: huella al cierre y semilla después), el 2° y 3° por <strong style="color:#fff;">ranking de puntos</strong>. Los puntos salen de lo <strong style="color:#fff;">apostado que informa JUGAYGANA</strong> (se lee jugador por jugador, en ronda: puede tardar unas horas en reflejarse) y de las cargas. Sólo pueden ganar los que se <strong style="color:#fff;">anotan</strong> desde la app. Los premios en plata (SORTEO EXTRA y quincenales) se acreditan con <strong style="color:#fff;">💸 Acreditar</strong>: cada premio se paga una sola vez y, si JUGAYGANA no confirma, queda <strong style="color:#fff;">🛑 bloqueado</strong> hasta que el admin general lo resuelva; los premios en especie se entregan a mano. Sólo el admin general cambia la config, sortea y acredita.</p>
+                </div>
+                <div id="srtAdmin" class="dia srt-adm">Cargando…</div>
+            </section>
+
             <!-- #117 HISTORIAS (réplica #361/#742/#772 de PICA ROJA): manuales -->
             <section id="storiesSection" class="section">
                 <div class="panel-header">

@@ -935,3 +935,85 @@ Monto: `_generalBonusAmount` = pct% hasta `capArs` (0 = sin tope) + `excessPct`%
   "carga devuelta como duplicada" (#270b): acá un duplicado lo frena `HgcashCharge` ANTES de cargar y el bono es una operación aparte.
 - **Tope 30% de lo automático:** el general queda EXENTO (como los lotes): lo configura a mano el admin general con fecha de fin.
 - Test en frío: `node scripts/test-general-bonus.js`.
+
+## 13. Sorteos (#128, réplica #271 → #271d de BUFFALOGIROX adaptada a JUGAYGANA)
+
+- **Interruptores:** `featureFlags.sorteos` (COMANDOS → 🧩 Funciones), APAGADO de fábrica. Apagado ⇒ `GET /api/sorteos` responde
+  `{enabled:false, off:true}` (la PWA esconde el botón 🏆 `#menuSorteosBtn` de la barra y las tarjetas `[data-srt-cards]`), TODAS las demás
+  rutas 404 `FEATURE_OFF` (`_sorteoGate`), `_sorteoTick` devuelve `{off:true}`, `_sorteoNudgeTick` no hace nada, el ítem del panel
+  (`data-feature="sorteos"`) y el botón del chat `#btnSorteoExplain` quedan ocultos; `/api/config/access` informa `features.sorteos`. Con la
+  función prendida hay un 2° interruptor (`Config['sorteos'].enabled`, "Sorteos visibles en la app", también APAGADO).
+- **Todo el server en UN bloque** de server.js entre `// ===== #271 SORTEOS` y `// ===== fin #271 SORTEOS =====` (antes del SPA fallback,
+  después de `authMiddleware`). `scripts/test-sorteos-server.js` lo corta por esas marcas y lo corre en un `vm`: no mover código afuera ni
+  cambiar las marcas (son las de la fuente a propósito). Fuera del bloque: `features.sorteos` en `/api/config/access`, `metadata` en la
+  proyección de `GET /api/messages/:userId`, los comandos `/sys_sorteo_{explain,winner,paid,nudge}` y `link` de los lotes
+  (`_createNotifBatchFromBody` valida `/?open=<sección>`; el envío del lote lo pasa como `data.url` de la push y como
+  `metadata.action` del mensaje).
+- **Reglas puras:** `src/services/sorteos.js` (defaults, `normalize`, `periodOf`, `computePoints`, tickets, `drawIndex`, `extraShuffle`,
+  `commitBlock` / `revealBlock`, Bases `terms(cfg, key, now, brand)`, `explainVars`, `drawKey` / `extraKey` / `prizeRef`). Tiempos:
+  `FREEZE_H=6`, `REVEAL_H=48`, `MIN_GAP_H=12`, `MID_REVEAL_HOUR=20`. Modelos `SorteoEntry` (único userId+key), `SorteoScore` (único
+  key+periodKey+userId), `SorteoTicket` (único key+periodKey+n y parcial key+periodKey+userId+seq), `SorteoCounter`, `SorteoImage`.
+- **De dónde salen los puntos (adaptación JUGAYGANA):**
+  - APOSTADO = `total_bets` de `royalty-statistics` (`referralRevenueService.getUserNetwinForDateRange(...).totalBets`), el mismo endpoint
+    del netwin de reembolsos y referidos, pedido por jugador para `[inicio del período, ahora]` (fechas ART como epoch). No existe consulta
+    por lote ni "apostado por día": la apuesta por día es la diferencia entre los acumulados guardados (`SorteoScore.cum`), con el techo
+    diario. Si un jugador pasa más de un día sin leerse, lo de esos días cae en el día de la lectura (y lo recorta el techo).
+  - `_sorteoStats` (en serie, pausa `SORTEO_STATS_PAUSE_MS`=120 ms): presupuesto por pasada `SORTEO_STATS_MAX`=1.500 consultas entre
+    todos los sorteos; `_sorteoTickOne` pide primero a quien hace más que no se lee, saltea a quien se leyó hace < 45 min y a quien ya
+    tiene la lectura final de un período cerrado (`statUntil ≥ fin`). `SORTEO_STATS_FAIL_STOP`=25 fallas seguidas ⇒ no se consulta más en
+    la pasada. Una falla NO devuelve nada para ese jugador: su `cum` no se toca (los puntos por cargas, que son locales, sí se recalculan).
+    Tramos de `SORTEO_STATS_SEG_DAYS`=31 días; el tramo cerrado hace 6 h o más se guarda en `SorteoScore.segs`.
+  - REGALOS para la proporción "los bonos no suman" (`realShare = cargas / (cargas + regalos)`): Transaction locales del período
+    (`SORTEO_GIFT_MATCH`: `bonus`, `refund`, `fire_reward` y "cargas" con source de regalo). Cargas reales: `SORTEO_REAL_DEP`.
+  - Diag en `Config['sorteodiag']`: `runs['<key>']` / `runs['<key>:prev']` con `stats {asked, ok, fail, sinLeer}`, `pendingFinal`, `warn`;
+    `stats` global de la pasada.
+- **Motor `_sorteoTick`** (cada hora, 1ª a los 3 min): lock con dueño `_sorteoLock('tick')` (`Config['srtlock_*']`; si la base falla NO
+  corre) que queda "descansando" 50 min tras una pasada real (una pasada por hora entre todas las instancias). Tickets: se emite la
+  DIFERENCIA contra lo realmente emitido (`SorteoTicket`), con `seq` por cliente ⇒ nunca se duplican ni bajan. El mensual procesa también
+  el mes que cerró (`prevPeriod`). ACTIVACIÓN (`Config['sorteoactivated']`): un período que cerró antes de la primera pasada con todo
+  prendido nunca se puntúa ni se sortea; se reinicia sola si el motor no corrió un período entero, o con "⏮ Reiniciar activación".
+- **Sorteo verificable:** registro `Config['sorteodraws']` escrito POR CAMPO con escrituras condicionales (`_sorteoDrawSaveIf`; nunca el
+  objeto entero). Huella una vez (congela la lista de tickets que pueden ganar en `Config['srtfrz:<llave>:<hash16>']`, en partes de 20.000;
+  afuera bloqueados / `fraudFlags` / staff / multicuenta por banco) → semilla una vez (`revealedAt: null`); ganador =
+  `lista[sha256(semilla|llave) mod cantidad]`. Sin "adelantar": `commitBlock` / `revealBlock` valen para el motor y para el panel. El panel
+  nunca recibe la semilla antes de revelar (`_sorteoNoSeed`). 2° y 3° congelados con la huella (`rankTop`). SORTEO EXTRA: huella →
+  semilla ≥ 12 h después, mezcla `extraShuffle` (otro dominio que la huella), una sola vez. **Adaptación:** la huella AUTOMÁTICA del 1°
+  premio espera mientras haya jugadores sin la lectura final de lo apostado (`holdMain`), hasta 3 días después del cierre.
+- **Multicuenta por banco** (`_sorteoBankMulti`): identidad = CUIT de origen (`fromCUIT`, hgcash) o, sin CUIT, nombre normalizado
+  (`fromKey` de Finpro / `_bankFromKey(fromName)`); compartida por dos `matchedUserId` en estados acreditados (`SORTEO_BANK_STATES`) ⇒
+  afuera. No cuentan nuestros titulares (`_sorteoOurHolders`: `Config['cbu']`, cuentas hgcash y Finpro).
+- **Premios en plata** (SORTEO EXTRA y quincenales): SOLO desde el panel, admin general, `POST /api/admin/sorteos/:key/pay`
+  `{kind:'extra'|'mid', periodKey, date?, userId}`. JUGAYGANA no tiene reference idempotente ni rollover: la garantía de UN pago es local.
+  Marcas por cliente dentro del acta (`value.<llave>.<marca>.<userId>`):
+  1. lock `pay-<ref>` (15 min; se borra al terminar) y premio sin `paid` / `blocked`;
+  2. `sending` — escrita CONDICIONAL antes de mandar (sigue siendo el ganador y no hay `sending` / `credited` / `paid` / `blocked`). Si no
+     se puede escribir, no se manda nada (503 / 409);
+  3. `jugaygana.creditUserBalanceVerified(username, monto, jugayganaUserId)`:
+     - rechazo LIMPIO ⇒ se quita `sending`, `payErr`, 502 "no entró nada" (se reintenta a mano);
+     - `ambiguous` o excepción ⇒ `blocked` + `payErr` (`verify:true`, "VERIFICAR…") + `_alertMoneyAmbiguous`; SIN `credited`; 409 `PRIZE_BLOCKED`;
+     - éxito ⇒ `credited` enseguida (y se quita `sending`). Si no se puede escribir, `sending` queda ⇒ el próximo intento BLOQUEA;
+  4. Transaction `type:'bonus'`, id FIJO `srt-<ref>`, `metadata.source:'sorteo_prize'` (E11000 = ya existe);
+  5. `paid` condicional (sigue siendo el ganador y no estaba pagado) ⇒ aviso `/sys_sorteo_paid` al cliente.
+  Un intento con `credited` salta directo al paso 4 (no llama a JUGAYGANA). Un intento que encuentra `sending` sin resultado (el proceso
+  murió después de mandar) BLOQUEA y alerta. Nada se reintenta solo.
+- **Resolver un premio bloqueado:** `POST /api/admin/sorteos/:key/pay-resolve` `{…, entered: true|false}` (sólo admin general, mismo
+  lock). `true` ("ya entró") ⇒ `credited {resolved:'entered'}` + Transaction + `paid` SIN mandar plata. `false` ("no entró") ⇒ borra
+  `blocked` / `sending` / `payErr` (no se puede si hay `credited`). Cada resolución queda en `value.<llave>.resolutions[]` y en una nota
+  interna del chat del cliente. En el panel: botones "✅ Ya entró" / "↩️ No entró" en la celda del premio.
+- **Rutas:** app `GET /api/sorteos`, `GET /api/sorteos/:key/frozen` ("ver lista"), `POST /api/sorteos/:key/join` (requisitos: app,
+  notificaciones, celular VERIFICADO `phoneVerified`, una carga, cuenta con 7 días; el requisito "Comunidad" no existe acá), `GET
+  /api/sorteos/img/:id`. Panel (`adminMiddleware`; editar / sortear / acreditar / resolver / aviso = rol `admin`): `GET|PUT
+  /api/admin/sorteos`, `POST …/prize-image`, `…/recalc`, `GET …/:key/tickets`, `POST …/:key/draw/:step`, `…/:key/draw-extra`,
+  `…/:key/pay`, `…/:key/pay-resolve`, `…/:key/reactivate`, `…/explain`, `GET …/stats`, `POST …/nudge/run`.
+- **Aviso semanal** (`_sorteoNudgeTick`, cada 10 min; lunes ART 12 h y 19 h, `/sys_sorteo_nudge`): a quien cargó en 30 días y no se anotó
+  al mensual, como LOTE sin regalo por `_createNotifBatchFromBody` (`giftType:'none'`, `dailyCap:1`, `monthlyCap` del Centro de avisos,
+  `link:'/?open=sorteos'`). 10 h: historia `app:sorteos` SÓLO si `featureFlags.stories`.
+- **PWA:** `public/js/sorteos.js` (`VIP.sorteos`; arma su ventana `#srtModal`), `public/css/sorteos.css`. Entradas: botón 🏆
+  `#menuSorteosBtn` de la barra, tarjetas `#srtHomeCards` en `#homePanel`, push `/?open=sorteos` (y `vip-open` del SW), historia
+  `app:sorteos`, botón del chat (`metadata.action:'sorteos'`, visible sólo con `html.srt-on`). `VIP.ui.showChatScreen` llama
+  `VIP.sorteos.init()`.
+- **Panel:** `#sorteosSection` (`loadSorteos` y compañía al final de admin.js): config, fotos, Participando / Anotados / Tickets / Sorteo
+  (actas + 💸 del quincenal) / SORTEO EXTRA / 📈 ¿Sirve?. El renglón del motor muestra cuántas lecturas de JUGAYGANA salieron bien.
+- **No existe acá (sí en la fuente):** rollover de premios, equipos / marca por equipo, Comunidad, `STAFF_SECTION_API`, stats por lote.
+- **Tests:** `node scripts/test-sorteos-rules.js`, `test-sorteos-server.js` (incluye ambiguo + resolución), `test-sorteos-front.js`.
+

@@ -8,6 +8,62 @@
 
 ## Sesión 2026-12-04
 
+### 128. 🏆 SORTEOS (mensual + Gran Sorteo) — réplica #271 → #271d de BUFFALOGIROX adaptada a JUGAYGANA, APAGADOS de fábrica — PWA v66 · admin-sw v52
+- **Qué es:** dos sorteos con ranking ('mensual' y 'gran'): 1° premio por TICKETS numerados (rifa verificable: huella + semilla sobre una
+  lista CONGELADA), 2° y 3° por ranking de PUNTOS, SORTEO EXTRA en plata y quincenales, aviso semanal (lunes) y explicación desde Soporte.
+  Se replicó el estado FINAL de BUFFALOGIROX (commit `ce9d8ae`, que pasó 3 auditorías y una corrida real), no la historia.
+- **Dos interruptores, los dos APAGADOS:** `featureFlags.sorteos` (COMANDOS → "🧩 Funciones nuevas — prender / apagar") y, adentro de la
+  sección, `Config['sorteos'].enabled` ("Sorteos visibles en la app"). Con la función apagada: `GET /api/sorteos` → `{enabled:false, off:true}`,
+  el resto de las rutas 404 `FEATURE_OFF`, motor y aviso inertes, botón 🏆 de la barra / tarjetas del inicio / ítem del panel / botón del chat ocultos.
+- **Archivos nuevos:** `src/services/sorteos.js` (reglas puras), modelos `SorteoEntry/Score/Ticket/Counter/Image`, `public/js/sorteos.js`,
+  `public/css/sorteos.css`, tests `scripts/test-sorteos-{rules,server,front}.js`. **Tocados:** `server.js` (bloque entre `// ===== #271 SORTEOS`
+  y `// ===== fin #271 SORTEOS =====` — se conservaron las marcas de la fuente para que el test lo recorte —, `features.sorteos` en
+  `/api/config/access`, `metadata` en `GET /api/messages/:userId`, 4 comandos `/sys_sorteo_*`, `link` de los lotes), `featureFlags.js`,
+  `NotifBatch.link`, índice `BankMovement {matchedUserId, matchStatus}`, PWA (`index.html`, `ui.js`, `chat.js`, `stories.js`, SW) y panel
+  (`index.html`, `admin.js`, `admin.css`, `admin-sw.js`).
+- **LO QUE CAMBIA RESPECTO DE BUFFALOGIROX (y por qué):**
+  1. **De dónde salen los puntos.** Allá: stats de 1girox por LOTE (100 jugadores por request, apostado + bono otorgado). Acá JUGAYGANA
+     no tiene consulta por lote ni un "apostado por día": lo que hay es `royalty-statistics` (la fuente del netwin de reembolsos/referidos),
+     que devuelve `totals.ARS.total_bets` por jugador y rango de fechas. Se usa ESO (`referralRevenueService.getUserNetwinForDateRange` →
+     `totalBets`), el acumulado del período, y la apuesta por día sale — igual que en la fuente — de la diferencia entre acumulados guardados
+     (`SorteoScore.cum`). No se inventa ningún dato de apuestas.
+  2. **Costo / JUGAYGANA flaky.** Una consulta por jugador ⇒ en serie, con pausa de 120 ms y un TOPE de 1.500 consultas por pasada entre
+     todos los sorteos (`SORTEO_STATS_MAX`), primero los que hace más que no se leen (ronda: lo que no entra, entra en la próxima hora). No se
+     vuelve a leer a quien se leyó hace menos de 45 min ni a quien ya tiene la lectura final de un período cerrado. 25 fallas seguidas ⇒ se
+     da por caída y no se manda nada más en esa pasada. Una consulta que falla NO toca lo guardado de ese jugador (puntos de juego, apostado
+     y tickets quedan; los puntos por cargas se recalculan igual porque son locales). Períodos de más de 31 días (Gran Sorteo) van en tramos
+     y el tramo cerrado se guarda (`SorteoScore.segs`). Campos nuevos: `statAt`, `statUntil`, `segs`.
+  3. **Cierre.** La huella automática del 1° premio ESPERA a que todos los jugadores del período tengan la lectura final (`pendingFinal`
+     en el diag), hasta 3 días después del cierre (después sale con lo guardado). Los quincenales no esperan.
+  4. **"Los bonos no suman".** JUGAYGANA no informa bonos: la proporción `cargas / (cargas + regalos)` usa los regalos que ESTA app acreditó
+     en el período (Transaction `bonus` / `refund` / `fire_reward` + "cargas" que son regalos: `SORTEO_GIFT_MATCH`).
+  5. **Pago de premios en plata.** Allá: `girox.creditGift` con reference idempotente. Acá: `jugaygana.creditUserBalanceVerified` (la función
+     que manda CLAUDE.md), que NO tiene reference: la garantía de UN pago es local y en pasos — lock `pay-<ref>` → marca `sending` condicional
+     en el acta ANTES de mandar → crédito → `credited` apenas se confirma → Transaction con id fijo `srt-<ref>` → `paid` condicional. Rechazo
+     limpio ⇒ se suelta `sending`, 502, se reintenta a mano. **Ambiguo, excepción, intento que quedó a medias o "acreditado sin poder
+     anotarlo" ⇒ el premio queda BLOQUEADO** (`blocked` + `payErr` "VERIFICAR…" + `_alertMoneyAmbiguous`, sin `credited`): ningún click lo
+     vuelve a pagar y nada se reintenta solo.
+  6. **Acción nueva "✅ Ya entró / ↩️ No entró"** (`POST /api/admin/sorteos/:key/pay-resolve`, sólo admin general): "ya entró" marca
+     acreditado + Transaction + pagado SIN mandar plata; "no entró" quita el bloqueo para volver a tocar 💸 Acreditar. Queda registrado en
+     `resolutions` y en una nota interna del chat.
+  7. **Sin rollover.** JUGAYGANA no tiene multiplicador: se sacó `payout.rolloverX` (config, panel, Transaction, aviso) y ni las Bases ni
+     `/sys_sorteo_paid` lo nombran ("se acreditan directamente en tu saldo").
+  8. **Sin lo que esta app no tiene:** equipos (marca fija `VIPCARGAS` en las Bases, sin staff de equipo), Comunidad (el requisito
+     `telegram` queda forzado en apagado y sin tilde en el panel), `STAFF_SECTION_API` (no existe acá: el acceso es `adminMiddleware` + "sólo
+     admin general" = rol `admin` para editar / sortear / acreditar / resolver), `_giftMeta`, `_sendUserSystemMessage` (el bloque trae su
+     `_sorteoSendUserMsg`), `_ourHolderNames` (el bloque trae `_sorteoOurHolders`).
+  9. **Multicuenta por banco.** Acá `fromKey` sólo lo llena Finpro: la identidad es el CUIT de origen (hgcash) o, sin CUIT, el nombre
+     normalizado (`fromKey` / `_bankFromKey(fromName)`).
+  10. **PWA.** No hay menú ☰: el acceso es un botón 🏆 en la barra de arriba (mismo id `menuSorteosBtn`). Textos: "se actualiza varias
+      veces por día" (no "cada hora": la lectura es en ronda), sin "plata real" suelto.
+- **Validación:** `node --check` en todo lo tocado, `node scripts/check-tdz.js`, grep de funciones duplicadas vacío (server.js y admin.js),
+  y TODOS los `scripts/test-*.js` en verde (los 3 de sorteos + los 7 que ya había). El de server cubre el camino ambiguo y la resolución.
+- **NO probado (no hay node_modules ni base acá):** el server real, Mongo real (las escrituras condicionales del acta se probaron contra un
+  simulador), el `total_bets` real de `royalty-statistics` (el campo se parsea desde siempre pero nadie lo usaba para decidir nada: mirar el
+  primer "↻ Recalcular" con un jugador conocido antes de prender "Sorteos visibles"), y el ritmo real de 1.500 consultas por hora.
+- **Antes de prender:** cargar premios/fechas, revisar las Bases en la app con un usuario de prueba, y mirar en la sección el renglón del
+  motor ("apostado leído de JUGAYGANA: X de Y consultas").
+
 ### 127b. Correcciones de la auditoría del #127 (bono general de carga) + dos bugs viejos de bonos en la carga — admin-sw v51
 - **Contexto:** la auditoría independiente del #127 no encontró nada grave; se corrigen los detalles que marcó. Sin cambios de diseño:
   NO se agrega un "sin bono general" en la carga manual ni se le pone el tope 30% (las dos cosas, decididas por el owner 2026-12-04: así como está).

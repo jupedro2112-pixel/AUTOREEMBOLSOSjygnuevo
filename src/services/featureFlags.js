@@ -1,6 +1,6 @@
 // #115 (owner 2026-10-26): INTERRUPTORES de las funciones replicadas de PICA ROJA (PICAROJA30).
 // Todas arrancan APAGADAS y se prenden/apagan desde el panel → COMANDOS → "🧩 Funciones" (solo admin
-// general). Viven en Config['features'] = { datosIa, fraudRadar, notifCenter, autopilot, stories, legacyNotifs }.
+// general). Viven en Config['features'] = { datosIa, fraudRadar, notifCenter, autopilot, stories, legacyNotifs, sorteos }.
 // Cache de 30 s por proceso (en AWS EB cada instancia refresca sola; apagar algo tarda como mucho 30 s).
 //
 // `legacyNotifs` es el sistema de notificaciones automáticas ANTERIOR de esta página (estrategia programada
@@ -18,7 +18,8 @@ const DEFAULTS = Object.freeze({
   notifCenter: false,  // panel → Centro de avisos (recorrido de retención, recordatorios de reembolso, preferencias)
   autopilot: false,    // cronograma → piloto automático de notificaciones (1 campaña/día a las 19 h)
   stories: false,      // historias (manuales + automáticas) en la app
-  legacyNotifs: false  // sistema de notificaciones automáticas anterior (ScheduledNotif + reglas + encuesta)
+  legacyNotifs: false, // sistema de notificaciones automáticas anterior (ScheduledNotif + reglas + encuesta)
+  sorteos: false       // #128 (réplica #271 de BUFFALOGIROX): sorteos con ranking, tickets y premios (app + panel + motor + aviso semanal)
 });
 
 const LABELS = Object.freeze({
@@ -27,7 +28,8 @@ const LABELS = Object.freeze({
   notifCenter: 'Centro de avisos (recorrido de retención por cliente, tope diario/mensual, recordatorios de reembolso, qué avisos quiere cada uno)',
   autopilot: 'Notificaciones programadas automáticas (una campaña por día a las 19 h en 3 tandas, sólo a quien tiene la app)',
   stories: 'Historias (manuales con bono +X% y automáticas: 5 por día, partidos, slot de la semana)',
-  legacyNotifs: 'Sistema de notificaciones automáticas ANTERIOR (estrategia programada + reglas + encuesta)'
+  legacyNotifs: 'Sistema de notificaciones automáticas ANTERIOR (estrategia programada + reglas + encuesta)',
+  sorteos: 'Sorteos (mensual + Gran Sorteo: ranking por puntos, tickets numerados, sorteo verificable, SORTEO EXTRA en plata, aviso semanal y explicación en Soporte)'
 });
 
 let _cache = { at: 0, v: null };

@@ -1961,3 +1961,10 @@ body {
 .in-box .in-s { font-size:.72rem; color:#9ca3af; margin-top:2px; }
 .in-note { background:rgba(255,255,255,.04); border:1px dashed rgba(255,255,255,.15); border-radius:10px; padding:.6rem .8rem; font-size:.85rem; color:#cbd5e1; }
 .in-h { font-size:.95rem; margin:.9rem 0 .3rem; color:#d4af37; }
+
+/* #128 SORTEOS (panel): pestañas y fila de KPIs (las tarjetas usan .dia-kpi de Datos IA) */
+.srt-adm .at-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.srt-adm .at-tabs button { padding: 7px 12px; border-radius: 9px; border: 1px solid var(--p-border, #333); background: transparent; color: inherit; font-weight: 700; cursor: pointer; }
+.srt-adm .at-tabs button.on { background: var(--p-gold, #d4af37); color: #111; border-color: transparent; }
+.srt-adm .at-kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 8px; margin: .4rem 0; }
+.srt-adm label { font-size: .85rem; }

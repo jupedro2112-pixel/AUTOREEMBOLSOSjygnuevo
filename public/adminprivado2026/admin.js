@@ -1728,6 +1728,7 @@ async function selectConversation(userId, username) {
     { const _fb = document.getElementById('chatFraudBanner'); if (_fb) { _fb.style.display = 'none'; _fb.innerHTML = ''; } }
     if (elements.chatBlockedReason) elements.chatBlockedReason.textContent = '';
     if (elements.btnBlock) elements.btnBlock.style.display = 'none';
+    { const b = document.getElementById('btnSorteoExplain'); if (b) b.style.display = 'none'; } // #128
     if (elements.btnUnblock) elements.btnUnblock.style.display = 'none';
     // Reset del banner de premio Fueguito hasta que loadUserInfo confirme el estado
     const fireBanner = document.getElementById('chatFireBonusBanner');
@@ -2577,6 +2578,7 @@ async function loadUserInfo(userId) {
 
         // Reflejar estado de bloqueo en el header del chat
         applyBlockStateToChatHeader(user);
+        applySorteoExplainToChatHeader(user); // #128
 
         // Alerta de posible multicuenta (fire-and-forget; nunca frena el chat).
         renderFraudBanner(userId);
@@ -4681,6 +4683,7 @@ function switchSection(section) {
     if (section === 'banksConfig') { if (currentAdmin?.role !== 'admin') { showToast('No tienes permiso para acceder a esta sección', 'error'); return; } loadBanksConfigSection(); } // #122
     if (section === 'fraud') { if (!_featureOnOrToast('fraudRadar', 'Alertas de estafa')) return; loadFraud(); } // #116
     if (section === 'stories') { if (!_featureOnOrToast('stories', 'Historias')) return; loadAppStories(); } // #117
+    if (section === 'sorteos') { if (!_featureOnOrToast('sorteos', 'Sorteos')) return; loadSorteos(); } // #128
     if (section === 'cronohist') { if (!_featureOnOrToast('stories', 'Historias')) return; loadStoriesAuto(); } // #117
     if (section === 'notifCenter') { if (!_featureOnOrToast('notifCenter', 'El Centro de avisos')) return; loadNotifCenter(); } // #118
     if (section === 'weeklyReview') { if (!_featureOnOrToast('notifCenter', 'El Centro de avisos')) return; loadWeeklyReview(); } // #118
@@ -15642,3 +15645,211 @@ window.updateNotifScheduleUI = updateNotifScheduleUI;
     setInterval(load, 60000);
     setTimeout(load, 4000); setTimeout(load, 15000);
 })();
+
+// ===== #128 SORTEOS (réplica #271 de BUFFALOGIROX adaptada a JUGAYGANA; panel). Sólo con la función prendida (COMANDOS → 🧩 Funciones). =====
+let _srtData = null, _srtTab = 'mensual', _srtSub = 'ranking';
+async function loadSorteos() {
+    const box = document.getElementById('srtAdmin'); if (!box) return;
+    try {
+        const r = await authFetch('/api/admin/sorteos'); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error');
+        _srtData = j; _srtRender();
+    } catch (e) { box.innerHTML = '<div style="color:#ff8080;">' + escapeHtml(e.message) + '</div>'; }
+}
+function srtTab(k) { _srtTab = k; _srtRender(); } function srtSub(k) { _srtSub = k; _srtRender(); }
+function _srtRender() {
+    const box = document.getElementById('srtAdmin'); if (!box || !_srtData) return;
+    const c = _srtData.config, d = _srtData.sorteos || {}, diag = _srtData.diag || {}; const m = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('es-AR'); const n = (x) => Number(x || 0).toLocaleString('es-AR');
+    const f = (dt) => dt ? new Date(dt).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+    const st = { soon: '⏳ Todavía no empezó', live: '🟢 EN CURSO', closed: '🔴 Cerrado' };
+    const run = (k) => { const x = diag.runs && diag.runs[k]; if (!x) return 'sin corrida'; if (x.error) return '❌ ' + escapeHtml(x.error); if (x.skipped) return '— ' + escapeHtml(x.skipped); const sx = x.stats || {}; return n(x.candidates) + ' jugadores con carga · ' + n(x.scored) + ' puntuados · apostado leído de JUGAYGANA: ' + n(sx.ok) + ' de ' + n(sx.asked) + ' consultas' + (sx.fail ? ' (' + n(sx.fail) + ' fallaron: quedan con lo guardado)' : '') + (sx.sinLeer ? ' · ' + n(sx.sinLeer) + ' todavía sin leer (entran en la próxima pasada)' : '') + (x.pendingFinal ? ' · ⏳ ' + n(x.pendingFinal) + ' sin la lectura FINAL (la huella del 1° premio espera, hasta 3 días)' : '') + (x.warn ? ' · <b style="color:#fbbf24">' + escapeHtml(x.warn) + '</b>' : '') + ' · ' + Math.round((x.ms || 0) / 1000) + ' s'; };
+    const head = '<div class="card" style="margin-bottom:1rem"><div style="display:flex;gap:1.2rem;flex-wrap:wrap;align-items:center"><label><input type="checkbox" id="srtOn" ' + (c.enabled ? 'checked' : '') + ' onchange="sorteosSave({enabled:this.checked})"> <b>Sorteos visibles en la app</b></label>' +
+        '<span style="color:#888;font-size:.85rem">🛠 Motor: último cálculo ' + f(diag.lastTickAt) + (diag.lastError ? ' · <b style="color:#ff8080">' + escapeHtml(diag.lastError) + '</b>' : ' · sin errores') + '</span></div>' +
+        '<div style="margin-top:.5rem;font-size:.85rem;color:#888">Requisitos para anotarse: ' + ['app', 'notif', 'phone', 'deposit', 'week'].map((k) => '<label style="margin-right:.8rem"><input type="checkbox" ' + (c.requirements[k] ? 'checked' : '') + ' onchange="sorteosSave({requirements:{' + k + ':this.checked}})"> ' + ({ app: 'app instalada', notif: 'notificaciones', phone: 'celular verificado por SMS', deposit: 'una carga real', week: 'cuenta con 7 días (seguridad, #1039)' })[k] + '</label>').join('') + '</div>' +
+        '<div style="margin-top:.5rem;display:flex;gap:1rem;flex-wrap:wrap;align-items:center;font-size:.85rem">' +
+        '<label title="Lunes 12 h y 19 h: push a quien cargó en 30 días y no se anotó al mensual (10 h historia, sólo con Historias prendido)"><input type="checkbox" ' + ((c.nudge || {}).enabled ? 'checked' : '') + ' onchange="sorteosSave({nudge:{enabled:this.checked}})"> 📣 Aviso semanal (lunes)</label>' +
+        '<button class="btn btn-secondary btn-small" onclick="sorteosNudgeRun()">📣 Mandar el aviso ahora</button>' + (_srtData.nudgeLast && _srtData.nudgeLast.lastResult ? '<small style="color:#888">Último aviso: ' + escapeHtml(_srtData.nudgeLast.day || '') + ' · ' + escapeHtml((_srtData.nudgeLast.lastResult.done || []).join(' + ') || 'nada') + (_srtData.nudgeLast.lastResult.candidates != null ? ' · ' + n(_srtData.nudgeLast.lastResult.candidates) + ' sin anotarse · ' + n(_srtData.nudgeLast.lastResult.sent) + ' push' : '') + '</small>' : '') +
+        '<button class="btn btn-secondary btn-small" onclick="sorteosRecalc()">↻ Recalcular ahora</button>' +
+        (_srtData.canEdit ? '<button class="btn btn-secondary btn-small" onclick="sorteosReactivate()" title="Desde ahora: los períodos que cerraron antes no se sortean">⏮ Reiniciar activación</button><small style="color:#888">Activo desde: ' + escapeHtml(((_srtData.activation || {})[_srtTab] || '').slice(0, 16).replace('T', ' ') || '—') + '</small>' : '') + '</div></div>';
+    const tabs = '<div class="at-tabs" style="margin-bottom:.6rem">' + ['mensual', 'gran'].map((k) => '<button class="' + (_srtTab === k ? 'on' : '') + '" onclick="srtTab(\'' + k + '\')">' + escapeHtml(c[k].emoji + ' ' + c[k].title) + '</button>').join('') + '</div>';
+    const k = _srtTab, s = c[k], x = d[k] || { period: {}, counts: {}, anotados: [], ranking: [] };
+    // #967: + "📎 Adjuntar foto" (sube el archivo a la base y deja la URL en el campo); el campo acepta emoji o URL
+    const prz = (i) => { const img = String(s.prizes[i].img || ''); const isPic = /^(\/|https?:\/\/)/.test(img);
+        return '<div style="display:grid;grid-template-columns:44px 1.2fr 1fr 1fr auto;gap:.4rem;margin-bottom:.3rem;align-items:center"><span style="width:44px;height:34px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--p-border,#333);border-radius:8px;overflow:hidden;font-size:22px;background:#fff">' + (isPic ? '<img src="' + escapeHtml(img) + '" alt="" style="width:100%;height:100%;object-fit:cover">' : escapeHtml(img || '🎁')) + '</span><input class="form-input" id="srtP' + i + 'img" value="' + escapeHtml(img) + '" title="Emoji o foto: ruta /images/... o URL https://" placeholder="emoji o URL de la foto"><input class="form-input" id="srtP' + i + 'name" value="' + escapeHtml(s.prizes[i].name) + '" placeholder="' + (i + 1) + '° premio"><input class="form-input" id="srtP' + i + 'value" value="' + escapeHtml(s.prizes[i].value || '') + '" placeholder="valor / detalle"><label class="btn btn-secondary btn-small" style="white-space:nowrap;cursor:pointer" title="Subir una foto desde tu computadora (JPG/PNG/WEBP, hasta 600 KB)">📎 Adjuntar foto<input type="file" accept="image/jpeg,image/png,image/webp" style="display:none" onchange="sorteosPrizeUpload(\'' + k + '\',' + (i + 1) + ',this)"></label></div>'; };
+    const cfg = '<details class="card" style="margin-bottom:1rem"><summary style="cursor:pointer;font-weight:800">⚙️ Configuración del ' + escapeHtml(s.title) + ' <small style="color:#888;font-weight:600">· ' + (st[x.period.status] || '') + ' · período ' + escapeHtml(x.period.key || '') + '</small></summary><div style="margin-top:.7rem;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:.6rem">' +
+        '<label>Activo <input type="checkbox" id="srtEn" ' + (s.enabled ? 'checked' : '') + '></label>' +
+        '<label title="Se ve en la app como PRÓXIMAMENTE y nadie se puede anotar (#1138-i)">🔜 Próximamente (sin inscripción) <input type="checkbox" id="srtSoon" ' + (s.comingSoon ? 'checked' : '') + '></label>' +
+        '<label>Título <input class="form-input" id="srtTitle" value="' + escapeHtml(s.title) + '"></label><label>Emoji <input class="form-input" id="srtEmoji" value="' + escapeHtml(s.emoji) + '"></label>' +
+        (k === 'mensual' ? '<label>Mes de inicio (AAAA-MM) <input class="form-input" id="srtStartMonth" value="' + escapeHtml(s.startMonth) + '"></label>' : '<label>Desde (AAAA-MM-DD) <input class="form-input" id="srtStart" value="' + escapeHtml(s.start) + '"></label><label>Hasta <input class="form-input" id="srtEnd" value="' + escapeHtml(s.end) + '"></label>') +
+        '<label>Puntos <input class="form-input" type="number" id="srtPts" value="' + s.pts + '"></label><label>cada $ apostados <input class="form-input" type="number" id="srtPtsPer" value="' + s.ptsPer + '"></label><label>Hora de publicación <input class="form-input" type="number" id="srtPubH" value="' + (s.publishHour || 12) + '"></label>' +
+        // #981: techo diario, constancia, tickets, hitos y quincenales
+        '<label title="Por día cuentan hasta este monto apostado">techo diario $ <input class="form-input" type="number" id="srtDayCap" value="' + (s.dayCapArs || 0) + '"></label><label>+pts por día con carga <input class="form-input" type="number" id="srtDayPts" value="' + (s.dayDepositPts || 0) + '"></label><label>carga mínima del día $ <input class="form-input" type="number" id="srtDayMin" value="' + (s.dayDepositMin || 0) + '"></label>' +
+        '<label>+pts por semana constante <input class="form-input" type="number" id="srtWeekPts" value="' + (s.weekPts || 0) + '"></label><label>días con carga por semana <input class="form-input" type="number" id="srtWeekDays" value="' + (s.weekActiveDays || 3) + '"></label>' +
+        '<label>1 ticket cada N pts de juego <input class="form-input" type="number" id="srtTkPer" value="' + ((s.tickets || {}).per || 50) + '"></label><label>máx. tickets de juego por día <input class="form-input" type="number" id="srtTkCap" value="' + ((s.tickets || {}).dayCap || 0) + '"></label><label>tickets por día con carga <input class="form-input" type="number" id="srtTkDay" value="' + ((s.tickets || {}).activeDay || 0) + '"></label>' +
+        '<label>hito 10 cargas (tickets) <input class="form-input" type="number" id="srtMsTen" value="' + ((s.milestones || {}).tenDeposits || 0) + '"></label>' +
+        (k === 'gran' ? '<label>hito 1ª carga (tickets) <input class="form-input" type="number" id="srtMsFirst" value="' + ((s.milestones || {}).firstDeposit || 0) + '"></label><label>hito 4 semanas seguidas (tickets) <input class="form-input" type="number" id="srtMsFour" value="' + ((s.milestones || {}).fourWeeks || 0) + '"></label>' : '') +
+        '<label>quincenales activos <input type="checkbox" id="srtMidOn" ' + ((s.midDraws || {}).enabled ? 'checked' : '') + '></label><label>premio quincenal $ <input class="form-input" type="number" id="srtMidAmt" value="' + ((s.midDraws || {}).amount || 0) + '"></label><label>fechas (AAAA-MM-DD, coma) <input class="form-input" id="srtMidDates" value="' + escapeHtml(((s.midDraws || {}).dates || []).join(', ')) + '"></label>' +
+        '</div><div style="margin-top:.6rem"><b>Premios</b>' + prz(0) + prz(1) + prz(2) + '</div>' +
+        ('<div style="margin-top:.6rem;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.5rem"><label>SORTEO activo <input type="checkbox" id="srtExOn" ' + (s.extra.enabled ? 'checked' : '') + '></label><label>Nombre <input class="form-input" id="srtExTitle" value="' + escapeHtml(s.extra.title || '') + '"></label><label>ganadores <input class="form-input" type="number" id="srtExW" value="' + s.extra.winners + '"></label><label>monto $ c/u <input class="form-input" type="number" id="srtExAmt" value="' + s.extra.amount + '"></label><label>mín. cargas en el mes <input class="form-input" type="number" id="srtExMin" value="' + s.extra.minDeposits + '"></label><label>por cada N que cumplen (0 = cantidad fija) <input class="form-input" type="number" id="srtExPer" value="' + s.extra.per + '"></label><label>Sólo anotados <input type="checkbox" id="srtExJoin" ' + (s.extra.requireJoin ? 'checked' : '') + '></label></div>') +
+        '<div style="margin-top:.7rem"><button class="btn btn-primary" onclick="sorteosSaveForm(\'' + k + '\')">💾 Guardar</button></div></details>';
+    const cnt = x.counts || {};
+    const kpis = '<div class="at-kpis">' + _diaKpi('Estado', st[x.period.status] || '—') + _diaKpi('Anotados', n(cnt.anotados)) + _diaKpi('Participando (con puntos)', n(cnt.participantes)) + _diaKpi('Anotados con puntos', n(cnt.anotadosConPuntos)) + _diaKpi('🎟️ Tickets emitidos', n((x.tickets || {}).total), n((x.tickets || {}).last7) + ' en 7 días') + _diaKpi('SORTEO EXTRA', n(cnt.extraGanadores) + ' premios · ' + n(cnt.extraElegibles) + ' cumplen') + _diaKpi('Del ' + f(x.period.start).slice(0, 5) + ' al ' + f(x.period.end).slice(0, 5), 'ganadores ' + f(x.period.publishAt)) + '</div><div style="color:#888;font-size:.8rem;margin:.3rem 0 .8rem">🛠 ' + run(k) + '</div>';
+    const subs = '<div class="at-tabs" style="margin-bottom:.6rem"><button class="' + (_srtSub === 'ranking' ? 'on' : '') + '" onclick="srtSub(\'ranking\')">📊 Participando (' + n(x.ranking.length) + ')</button><button class="' + (_srtSub === 'anotados' ? 'on' : '') + '" onclick="srtSub(\'anotados\')">📝 Anotados (' + n(x.anotados.length) + ')</button>' + '<button class="' + (_srtSub === 'tickets' ? 'on' : '') + '" onclick="srtSub(\'tickets\')">🎟️ Tickets (' + n((x.tickets || {}).total) + ')</button><button class="' + (_srtSub === 'sorteo' ? 'on' : '') + '" onclick="srtSub(\'sorteo\')">🎲 Sorteo</button>' + ('<button class="' + (_srtSub === 'extra' ? 'on' : '') + '" onclick="srtSub(\'extra\')">🎁 ' + escapeHtml((s.extra && s.extra.title) || 'SORTEO') + '</button>') + '<button class="' + (_srtSub === 'stats' ? 'on' : '') + '" onclick="srtSub(\'stats\')">📈 ¿Sirve?</button></div>';
+    let body = '';
+    if (_srtSub === 'stats') {
+        body = '<div class="card" id="srtStats">Cargando…</div>'; setTimeout(sorteosStatsLoad, 0);
+    } else if (_srtSub === 'tickets') {
+        // #981: tickets emitidos (numerados, por origen) + buscador por cliente o número
+        const tk = x.tickets || { total: 0, byReason: {}, last: [] }; const br = tk.byReason || {};
+        body = '<div class="card"><div class="at-kpis">' + _diaKpi('Emitidos', n(tk.total)) + _diaKpi('Por juego', n(br.juego)) + _diaKpi('Por día con carga', n(br.dia)) + _diaKpi('Por hitos', n(br.hito)) + '</div>' +
+            '<div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.6rem 0"><input class="form-input" id="srtTkQ" placeholder="usuario o número de ticket" style="width:240px"><button class="btn btn-secondary" onclick="sorteosTicketsSearch()">🔎 Buscar</button><small style="color:#888">Cada ticket es un número correlativo a nombre del cliente; nunca se borra ni se reasigna.</small></div><div id="srtTkRes"></div>' +
+            '<details open style="margin-top:.6rem"><summary style="cursor:pointer;font-weight:800">Últimos emitidos</summary><table class="data-table"><thead><tr><th>#</th><th>Usuario</th><th>Origen</th><th>Cuándo</th></tr></thead><tbody>' + (tk.last || []).map((t) => '<tr><td><b>' + t.n + '</b></td><td>' + escapeHtml(t.username) + '</td><td>' + ({ juego: '🎰 juego', dia: '📅 día con carga', hito: '🏁 hito' }[t.reason] || t.reason) + '</td><td>' + f(t.at) + '</td></tr>').join('') + '</tbody></table></details></div>';
+    } else if (_srtSub === 'sorteo') {
+        // #981: sorteo del 1° premio (huella al cierre, semilla el día de publicación) y quincenales. Todo queda escrito (acta).
+        const tm = _srtData.times || { freezeH: 6, revealH: 48, minGapH: 12, midRevealHour: 20 };
+        const excl = (d) => (d && d.excludedCount ? '<details style="margin-top:.3rem"><summary style="cursor:pointer;font-size:.85rem">🚫 Excluidos al congelar la lista (' + n(d.excludedCount) + ')</summary><small>' + (d.excluded || []).map((x) => escapeHtml(x.username || x.userId) + ' (' + escapeHtml(x.why) + ')').join(' · ') + '</small></details>' : '');
+        const acta = (d, title, kind, date, pk) => { if (!d) return '<div class="card" style="margin-top:.5rem"><b>' + title + '</b><br><small style="color:#888">Sin huella publicada todavía' + (kind === 'main' ? ' (se publica sola 6 h después del cierre, con el último día ya puntuado; la semilla 48 h después del mediodía del día 1)' : ' (se publica sola ese día a las 00 h)') + '.</small><div style="margin-top:.4rem"><button class="btn btn-secondary btn-small" onclick="sorteosDrawStep(\'' + kind + '\',\'' + (date || '') + '\',\'commit\',\'' + escapeHtml(pk || '') + '\')">🔏 Publicar huella (si ya corresponde)</button> <small style="color:#888">' + (kind === 'main' ? 'Sólo con el período cerrado (+' + n(tm.freezeH) + ' h)' : 'Sólo desde ese día') + '; si no, el server lo rechaza.</small></div></div>';
+            const w = d.winner; return '<div class="card" style="margin-top:.5rem;border-color:' + (d.revealedAt ? 'var(--p-green,#16a34a)' : '#f59e0b') + '"><b>' + title + '</b> · ' + (d.revealedAt ? '✅ revelado' : '🔏 huella publicada') + '<br><small>Huella: <code>' + escapeHtml(d.seedHash || '') + '</code> · tickets: <b>' + n(d.total) + '</b> · pueden ganar (lista congelada): <b>' + n(d.count) + '</b> · publicada ' + f(d.committedAt) + ' por ' + escapeHtml(d.by || '') + (d.amount ? ' · premio ' + m(d.amount) : '') + '</small>' + excl(d) +
+                (d.revealedAt ? '<div style="margin-top:.4rem"><small>Semilla: <code>' + escapeHtml(d.seed || '') + '</code> · revelada ' + f(d.revealedAt) + ' por ' + escapeHtml(d.revealedBy || '') + '</small><div style="margin-top:.3rem;font-size:1.05rem">' + (w ? '🏆 Ticket <b>#' + w.n + '</b> → <b>' + escapeHtml(w.username) + '</b>' + (d.amount ? ' · ' + m(d.amount) : (d.prize ? ' · ' + escapeHtml(d.prize) : '')) : '— Sin ganador (' + escapeHtml(d.note || 'sin tickets') + ')') + '</div>' + ((d.rank || []).length ? '<small>Del ranking (congelado al publicar la huella): ' + d.rank.map((r2) => r2.pos + '° ' + escapeHtml(r2.username || '') + ' (' + n(r2.points) + ' pts)').join(' · ') + '</small>' : '') + '<p style="color:#888;font-size:.85rem;margin:.4rem 0 0">Verificación: ganador = ticket en la posición sha256(semilla + "|" + ' + escapeHtml(kind === 'mid' ? _srtTab + ':' + pk + ':mid:' + date : _srtTab + ':' + pk + ':main') + ') mod ' + n(d.count) + ' de la lista congelada (ordenada por número). ' + (kind === 'mid' ? 'El premio en plata se acredita con el botón (pago en pasos: nunca dos veces).' : 'El 1° premio se entrega a mano; el ganador ya recibió la push y hay nota en su chat.') + '</p>' + (kind === 'mid' && w && d.amount ? _srtPayCell(d, w.userId, 'mid', pk, date) : '') + '</div>'
+                    : '<div style="margin-top:.4rem"><button class="btn btn-primary btn-small" onclick="sorteosDrawStep(\'' + kind + '\',\'' + (date || '') + '\',\'reveal\',\'' + escapeHtml(pk || '') + '\')">🎲 Revelar semilla y sortear</button> <small style="color:#888">' + (kind === 'main' ? 'Se revela sola ' + n(tm.revealH) + ' h después de la publicación (el botón no funciona antes)' : 'Se revela sola desde las ' + n(tm.midRevealHour) + ' h de ese día') + ' · mínimo ' + n(tm.minGapH) + ' h después de la huella.</small></div>') + '</div>'; };
+        body = '<div class="card"><h3 style="margin:0 0 .4rem">🎲 Sorteo del 1° premio · ' + escapeHtml((s.prizes[0] || {}).name || '') + '</h3><p style="margin:0 0 .4rem;color:#888;font-size:.9rem">Al publicar la huella se congela la lista de tickets que pueden ganar: de anotados antes del cierre, sin bloqueados, marcados por el radar ni multicuenta por banco. Todos tienen la misma chance. El 2° y 3° premio salen del ranking y quedan guardados en el acta.</p>' +
+            acta(x.mainDraw, 'Período en curso ' + escapeHtml(x.period.key || ''), 'main', null, x.period.key) + (x.period.prevKey ? acta(x.prevMainDraw, 'Período anterior ' + escapeHtml(x.period.prevKey), 'main', null, x.period.prevKey) : '') +
+            ((x.midDraws || []).length ? '<h3 style="margin:1rem 0 .4rem">💵 Sorteos quincenales · ' + m((s.midDraws || {}).amount) + '</h3>' + x.midDraws.map((md) => acta(md.draw, 'Quincenal del ' + escapeHtml(md.date) + (md.status === 'soon' ? ' (todavía no llegó)' : ''), 'mid', md.date, x.period.key)).join('') : '') + '</div>';
+    } else if (_srtSub === 'ranking') {
+        body = x.ranking.length ? '<table class="data-table"><thead><tr><th>#</th><th>Usuario</th><th>Puntos</th>' + '<th>juego / días / semanas</th>' + '<th>Apostado</th><th>Plata real</th><th>Cargas</th><th>Anotado</th></tr></thead><tbody>' + x.ranking.map((r) => '<tr' + (r.joined ? '' : ' style="opacity:.6"') + '><td><b>' + r.rank + '</b></td><td>' + escapeHtml(r.username) + '</td><td><b>' + n(r.points) + '</b></td>' + '<td><small>' + n(r.basePts) + ' / +' + n(r.dayPts) + ' / +' + n(r.weekPts) + '</small></td>' + '<td>' + m(r.wagered) + '</td><td><small>' + Math.round((r.realShare || 0) * 100) + '%</small></td><td>' + n(r.deposits) + ' · ' + m(r.depositTotal) + '</td><td>' + (r.joined ? '✅' : '<span style="color:#f59e0b">no (no puede ganar)</span>') + '</td></tr>').join('') + '</tbody></table>' : '<div style="color:#888;padding:14px;text-align:center">Todavía nadie sumó puntos en este período' + (x.period.status === 'soon' ? ' (empieza el ' + f(x.period.start) + ')' : '') + '.</div>';
+    } else if (_srtSub === 'anotados') {
+        body = x.anotados.length ? '<table class="data-table"><thead><tr><th>Usuario</th><th>Se anotó</th><th>App</th><th>Notif</th><th>Celular</th><th>Carga</th><th>Puntos (período)</th><th>Cargas (período)</th></tr></thead><tbody>' + x.anotados.map((a) => { const ck = a.checks || {}; const t = (v) => v ? '✅' : '❌'; return '<tr><td>' + escapeHtml(a.username) + '</td><td>' + f(a.joinedAt) + '</td><td>' + t(ck.app) + '</td><td>' + t(ck.notif) + '</td><td>' + t(ck.phone) + '</td><td>' + t(ck.deposit) + '</td><td><b>' + n(a.points) + '</b></td><td>' + n(a.deposits) + ' · ' + m(a.depositTotal) + (a.eligible ? '' : ' <small style="color:#f59e0b">sin carga del período</small>') + '</td></tr>'; }).join('') + '</tbody></table>' : '<div style="color:#888;padding:14px;text-align:center">Todavía nadie se anotó.</div>';
+    } else {
+        // #939: SORTEO de $100.000 — transparente: participantes (todos los que cargaron >= N veces), mes cerrado vs en curso, semilla y método.
+        const e = s.extra, ex = x.extra || {}; const cur = ex.current || { candidates: [], count: 0, winners: 0 }, prev = ex.prev;
+        const exclX = (d) => (d && d.excludedCount ? '<details style="margin-top:.3rem"><summary style="cursor:pointer;font-size:.85rem">🚫 Excluidos (' + n(d.excludedCount) + ')</summary><small>' + (d.excluded || []).map((x) => escapeHtml(x.username || x.userId) + ' (' + escapeHtml(x.why) + ')').join(' · ') + '</small></details>' : '');
+        const pend = (d, pk, b) => !d || d.revealedAt ? '' : '<div class="card" style="margin-top:.6rem;border-color:#f59e0b"><b>🔏 ' + escapeHtml(pk) + ': huella publicada</b> ' + f(d.committedAt) + ' · ' + n(d.count) + ' participantes congelados · <code>' + escapeHtml(String(d.seedHash || '').slice(0, 24)) + '…</code>' + (b && b.reveal ? '<br><small style="color:#888">' + escapeHtml(b.reveal) + '</small>' : '') + exclX(d) + (d.method !== (_srtData.times || {}).extraMethod && _srtData.canEdit ? '<div style="margin-top:.4rem"><small style="color:#f59e0b">⚠️ Huella publicada con una versión anterior del sistema: no se puede revelar.</small> <button class="btn btn-secondary btn-small" onclick="sorteosDraw(\'' + escapeHtml(pk) + '\', \'discard\')">🗑 Descartar huella vieja</button></div>' : '') + '</div>';
+        const drawBox = (d, pk) => !d || !d.revealedAt ? '' : '<div class="card" style="margin-top:.6rem;border-color:var(--p-green,#16a34a)"><b>✅ ' + escapeHtml(pk) + ' sorteado</b> el ' + f(d.at) + ' por ' + escapeHtml(d.by) + ' entre <b>' + n(d.count) + '</b> participantes (mín. ' + n(d.minDeposits || e.minDeposits) + ' cargas)<br><small>Huella <code>' + escapeHtml(d.seedHash || '') + '</code> (publicada ' + f(d.committedAt) + ', con la lista congelada) · semilla <code>' + escapeHtml(d.seed || '') + '</code> (revelada ' + f(d.revealedAt) + ') · la lista se ordena por id y se mezcla con sha256(semilla|sorteo|shuffle) (' + escapeHtml(d.method || '') + '); los primeros ' + n((d.winners || []).length) + ' ganan. Con la misma lista y semilla, cualquiera obtiene el mismo resultado.</small>' +
+            '<table class="data-table" style="margin-top:.4rem"><thead><tr><th>#</th><th>Ganador</th><th>Premio</th><th>Acreditación</th></tr></thead><tbody>' + (d.winners || []).map((w, i) => '<tr><td>' + (i + 1) + '</td><td>' + escapeHtml(w.username) + '</td><td>' + m(w.amount) + '</td><td>' + _srtPayCell(d, w.userId, 'extra', pk, '') + '</td></tr>').join('') + '</tbody></table><p style="color:#888;font-size:.85rem;margin:.4rem 0 0">💸 Acreditar = el premio va al saldo del cliente en JUGAYGANA (crédito verificado por saldo). Cada premio se paga UNA vez: si JUGAYGANA no confirma, el premio queda 🛑 BLOQUEADO y no se reintenta solo — mirá el saldo / historial del cliente en JUGAYGANA y resolvelo con "✅ Ya entró" (lo marca pagado sin mandar plata) o "↩️ No entró" (lo libera para acreditarlo de nuevo). En la app salen con el nombre tapado.</p></div>';
+        const tbl = (list, title) => '<details ' + (list.length && list.length <= 60 ? 'open' : '') + ' style="margin-top:.5rem"><summary style="cursor:pointer;font-weight:800">' + title + ' (' + n(list.length) + ')</summary>' + (list.length ? '<table class="data-table"><thead><tr><th>Usuario</th><th>Cargas</th><th>Total cargado</th><th>Anotado</th></tr></thead><tbody>' + list.map((c) => '<tr><td>' + escapeHtml(c.username) + '</td><td><b>' + n(c.deposits) + '</b></td><td>' + m(c.depositTotal) + '</td><td>' + (c.joined ? '✅' : '—') + '</td></tr>').join('') + '</tbody></table>' : '<div style="color:#888;padding:10px">Nadie llegó todavía a ' + n(e.minDeposits) + ' cargas.</div>') + '</details>';
+        body = '<div class="card"><h3 style="margin:0 0 .4rem">🎁 ' + escapeHtml(e.title || 'SORTEO') + ' · ' + n(e.winners) + ' ganadores de ' + m(e.amount) + (e.per > 0 ? ' por cada ' + n(e.per) + ' que cumplen' : '') + '</h3>' +
+            '<p style="margin:0 0 .5rem">Participan <b>' + escapeHtml(ex.who || '') + '</b>. Cada cliente entra una sola vez. Se sortea el <b>día 1</b> sobre el mes CERRADO, desde acá, con semilla publicada (los clientes la ven en la app).</p>' +
+            '<div class="at-kpis">' + (prev ? _diaKpi('Mes cerrado ' + escapeHtml(prev.periodKey), n(prev.count) + ' cumplen · ' + n(prev.winners) + ' premios', prev.draw ? (prev.draw.revealedAt ? '✅ sorteado' : '🔏 huella publicada') : '⏳ pendiente de sortear') : '') + _diaKpi('Mes en curso ' + escapeHtml(cur.periodKey || ''), n(cur.count) + ' cumplen · ' + n(cur.winners) + ' premios', st[cur.status] || '') + '</div>' +
+            '<div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin:.6rem 0">' + (prev && !prev.draw && prev.count ? (prev.blocked && prev.blocked.commit ? '<small style="color:#888">' + escapeHtml(prev.blocked.commit) + '</small>' : '<button class="btn btn-primary" onclick="sorteosDraw(\'' + escapeHtml(prev.periodKey) + '\', \'commit\')">🔏 1) Publicar huella de ' + escapeHtml(prev.periodKey) + '</button>') : '') +
+            (prev && prev.draw && !prev.draw.revealedAt && !(prev.blocked && prev.blocked.reveal) ? '<button class="btn btn-primary" onclick="sorteosDraw(\'' + escapeHtml(prev.periodKey) + '\', \'reveal\')">🎲 2) Revelar semilla y sortear ' + escapeHtml(prev.periodKey) + '</button>' : '') + '<small style="color:#888">Se hace una sola vez: la huella congela la lista y la semilla se revela ' + n((_srtData.times || {}).minGapH || 12) + ' h después como mínimo. No se puede repetir.</small></div>' +
+            (prev ? pend(prev.draw, prev.periodKey, prev.blocked) + drawBox(prev.draw, prev.periodKey) : '') + pend(cur.draw, cur.periodKey, cur.blocked) + drawBox(cur.draw, cur.periodKey) +
+            (prev ? tbl(prev.candidates || [], '👥 Participantes del mes cerrado ' + escapeHtml(prev.periodKey)) : '') + tbl(cur.candidates || [], '👥 Participantes del mes en curso ' + escapeHtml(cur.periodKey || '')) + '</div>';
+    }
+    box.innerHTML = head + tabs + cfg + kpis + subs + body;
+    if (!_srtData.canEdit) box.querySelectorAll('input,button.btn-primary').forEach((el) => { if (el.id !== 'srtTkQ') el.disabled = true; });
+}
+async function sorteosSave(patch) {
+    try { const r = await authFetch('/api/admin/sorteos', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ config: patch }) }); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error'); showToast('💾 Guardado', 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+function sorteosSaveForm(k) {
+    const v = (id) => { const el = document.getElementById(id); return el ? el.value : undefined; }; const nn = (id) => Number(v(id)); const ck = (id) => !!(document.getElementById(id) || {}).checked;
+    const s = { enabled: ck('srtEn'), comingSoon: ck('srtSoon'), title: v('srtTitle'), emoji: v('srtEmoji'), pts: nn('srtPts'), ptsPer: nn('srtPtsPer'), publishHour: nn('srtPubH'), prizes: [0, 1, 2].map((i) => ({ pos: i + 1, img: v('srtP' + i + 'img'), name: v('srtP' + i + 'name'), value: v('srtP' + i + 'value') })) };
+    s.extra = { enabled: ck('srtExOn'), title: v('srtExTitle'), per: nn('srtExPer'), winners: nn('srtExW'), amount: nn('srtExAmt'), minDeposits: nn('srtExMin'), requireJoin: ck('srtExJoin') }; if (k === 'mensual') { s.startMonth = v('srtStartMonth'); }
+    else { s.start = v('srtStart'); s.end = v('srtEnd'); }
+    // #981
+    Object.assign(s, { dayCapArs: nn('srtDayCap'), dayDepositPts: nn('srtDayPts'), dayDepositMin: nn('srtDayMin'), weekPts: nn('srtWeekPts'), weekActiveDays: nn('srtWeekDays'), tickets: { per: nn('srtTkPer'), dayCap: nn('srtTkCap'), activeDay: nn('srtTkDay') },
+      milestones: Object.assign({ tenDeposits: nn('srtMsTen') }, k === 'gran' ? { firstDeposit: nn('srtMsFirst'), fourWeeks: nn('srtMsFour') } : {}), midDraws: { enabled: ck('srtMidOn'), amount: nn('srtMidAmt'), dates: String(v('srtMidDates') || '').split(/[\s,;]+/).filter(Boolean) } });
+    const patch = {}; patch[k] = s; sorteosSave(patch);
+}
+// #967: adjuntar foto de un premio desde el panel (se guarda en la base y se sirve por /api/sorteos/img/:id)
+function sorteosPrizeUpload(k, pos, input) {
+    const f = input && input.files && input.files[0]; if (!f) return;
+    if (f.size > 600 * 1024) { showToast('La foto pesa ' + Math.round(f.size / 1024) + ' KB: achicala a menos de 600 KB', 'error'); input.value = ''; return; }
+    const rd = new FileReader();
+    rd.onload = async function () {
+        try { const r = await authFetch('/api/admin/sorteos/prize-image', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: k, pos: pos, dataUrl: rd.result }) }); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error'); showToast('📎 Foto del premio ' + pos + ' subida', 'success'); loadSorteos(); }
+        catch (e) { showToast(e.message, 'error'); }
+    };
+    rd.readAsDataURL(f);
+}
+// #271d: REINICIAR ACTIVACIÓN del sorteo de la pestaña (admin general).
+async function sorteosReactivate() {
+    if (!confirm('¿Reiniciar la activación de este sorteo DESDE AHORA?\n\nLos períodos que cerraron antes de este momento NO se van a sortear nunca (ni solos ni desde el panel). El período en curso sigue normal.\n\nUsalo si los sorteos estuvieron apagados y no querés sortear lo que quedó atrás.')) return;
+    try { const r = await authFetch('/api/admin/sorteos/' + _srtTab + '/reactivate', { method: 'POST' }); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error'); showToast('⏮ Activación reiniciada', 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+window.sorteosReactivate = sorteosReactivate;
+async function sorteosRecalc() {
+    showToast('↻ Recalculando con los stats de 1girox…', 'info');
+    try { const r = await authFetch('/api/admin/sorteos/recalc', { method: 'POST' }); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error'); showToast('✅ Puntos recalculados', 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+// #981: huella / revelado del sorteo del 1° premio o quincenal
+async function sorteosDrawStep(kind, date, step, periodKey) {
+    const what = kind === 'mid' ? 'el quincenal del ' + date : 'el 1° premio';
+    if (!confirm(step === 'commit' ? '¿Publicar AHORA la huella de ' + what + '? Congela la lista de tickets que pueden ganar. Los clientes la ven en la app.' : '¿Revelar la semilla y sortear ' + what + '? El ganador recibe la push y queda escrito; no se puede deshacer.')) return;
+    try { const body = { kind }; if (kind === 'mid') body.date = date; if (periodKey) body.periodKey = periodKey; const r = await authFetch('/api/admin/sorteos/' + _srtTab + '/draw/' + step, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error'); showToast(step === 'commit' ? '🔏 Huella publicada (' + (j.draw.total || 0) + ' tickets)' : (j.draw.winner ? '🏆 Ticket #' + j.draw.winner.n + ' → ' + j.draw.winner.username : 'Sin ganador'), 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+async function sorteosTicketsSearch() {
+    const q = (document.getElementById('srtTkQ') || {}).value || ''; const box = document.getElementById('srtTkRes'); if (!box) return; box.innerHTML = 'Buscando…';
+    try { const r = await authFetch('/api/admin/sorteos/' + _srtTab + '/tickets?u=' + encodeURIComponent(q)); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error');
+        box.innerHTML = j.list.length ? '<div style="font-size:.85rem;margin:.3rem 0">' + j.list.length + ' ticket(s)' + (q ? ' de "' + escapeHtml(q) + '"' : '') + ' · de ' + j.total + ' emitidos</div><div style="display:flex;flex-wrap:wrap;gap:4px">' + j.list.map((t) => '<span title="' + escapeHtml(t.username + ' · ' + t.reason) + '" style="font:700 11px ui-monospace,monospace;padding:4px 6px;border:1px solid var(--p-border,#333);border-radius:6px">#' + String(t.n).padStart(5, '0') + (q && !/^\d+$/.test(q) ? '' : ' ' + escapeHtml(t.username)) + '</span>').join('') + '</div>' : '<small style="color:#888">Sin resultados.</small>'; }
+    catch (e) { box.innerHTML = '<span style="color:#f87171">' + escapeHtml(e.message) + '</span>'; }
+}
+window.sorteosDrawStep = sorteosDrawStep; window.sorteosTicketsSearch = sorteosTicketsSearch;
+async function sorteosDraw(periodKey, step) { // #271b: huella (congela la lista) → semilla; una sola vez, sin repetir
+    if (step === 'discard' && !confirm('¿Descartar la huella vieja del sorteo de ' + periodKey + '? No se reveló ni se pagó nada; después se vuelve a publicar con la versión actual.')) return;
+    if (step !== 'discard' && !confirm(step === 'commit' ? '¿Publicar la huella del sorteo de ' + periodKey + '? Congela la lista de participantes; los clientes la ven en la app.' : '¿Revelar la semilla y sortear ' + periodKey + '? Los ganadores salen en la app con el nombre tapado. No se puede repetir.')) return;
+    try { const r = await authFetch('/api/admin/sorteos/' + _srtTab + '/draw-extra', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ periodKey, step }) }); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error'); showToast(step === 'discard' ? '🗑 Huella vieja descartada' : step === 'commit' ? '🔏 Huella publicada (' + (j.draw.count || 0) + ' participantes)' : '🎲 ' + (j.draw.winners || []).length + ' ganadores sorteados', 'success'); _srtSub = 'extra'; loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+// #271: celda de ACREDITACIÓN de un premio en plata (SORTEO EXTRA o quincenal). Reference fija por premio en el server.
+function _srtPayCell(d, userId, kind, pk, date) {
+    const p = d && d.paid && d.paid[userId]; const er = d && d.payErr && d.payErr[userId];
+    const blk = d && ((d.blocked && d.blocked[userId]) || (d.sending && d.sending[userId] && !(d.credited && d.credited[userId]) ? { error: 'un intento anterior no terminó', at: d.sending[userId].at } : null));
+    const cr = d && d.credited && d.credited[userId];
+    const when = (t) => escapeHtml(new Date(t).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }));
+    if (p) return '<span style="color:var(--p-green,#16a34a);font-weight:800" title="' + escapeHtml('premio ' + p.ref) + '">✅ acreditado</span> <small style="color:#888">' + when(p.at) + ' · ' + escapeHtml(p.by || '') + (p.resolved ? ' · resuelto a mano ("ya entró")' : '') + '</small>';
+    if (!(_srtData && _srtData.canEdit)) return '<small style="color:#888">' + (blk && !cr ? '🛑 bloqueado: lo resuelve el admin general' : 'pendiente (lo acredita el admin general)') + '</small>';
+    const args = '\'' + kind + '\',\'' + escapeHtml(pk) + '\',\'' + escapeHtml(date || '') + '\',\'' + escapeHtml(userId) + '\'';
+    if (blk && !cr) return '<div style="border:1px solid #f87171;border-radius:8px;padding:.4rem .5rem;max-width:420px"><b style="color:#f87171">🛑 VERIFICAR en JUGAYGANA</b> <small style="color:#888">' + when(blk.at) + '</small><div style="font-size:.8rem;color:#fca5a5;margin:.2rem 0" title="' + escapeHtml(blk.error || '') + '">No se sabe si el premio entró (' + escapeHtml(String(blk.error || '').slice(0, 90)) + '). No se puede volver a acreditar hasta resolverlo.</div>' +
+        '<button class="btn btn-secondary btn-small" onclick="sorteosPayResolve(' + args + ', true, this)">✅ Ya entró</button> <button class="btn btn-secondary btn-small" onclick="sorteosPayResolve(' + args + ', false, this)">↩️ No entró</button></div>';
+    return '<button class="btn btn-primary btn-small" onclick="sorteosPay(' + args + ', this)">💸 ' + (cr ? 'Terminar de registrar' : 'Acreditar') + '</button>' + (cr ? ' <small style="color:#fbbf24">la plata ya entró (' + when(cr.at) + '): falta registrarlo — no se manda de nuevo</small>' : (er ? ' <small style="color:#f87171" title="' + escapeHtml(er.error || '') + '">falló: ' + escapeHtml(String(er.error || '').slice(0, 60)) + ' · no entró: se puede reintentar</small>' : ''));
+}
+async function sorteosPay(kind, periodKey, date, userId, btn) {
+    if (!confirm('¿Acreditar este premio en el saldo del cliente?\n\nSe paga UNA sola vez. Si JUGAYGANA no confirma, el premio queda bloqueado para verificar (no se reintenta solo).')) return;
+    if (btn) btn.disabled = true;
+    try { const r = await authFetch('/api/admin/sorteos/' + _srtTab + '/pay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, periodKey, date, userId }) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'error'); showToast(j.alreadyPaid ? 'Ya estaba acreditado' : '💸 Premio acreditado', 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); if (btn) btn.disabled = false; loadSorteos(); }
+}
+// Premio BLOQUEADO (JUGAYGANA no confirmó): el admin general dice si la plata entró o no, después de mirarlo en JUGAYGANA.
+async function sorteosPayResolve(kind, periodKey, date, userId, entered, btn) {
+    const q = entered ? '¿Confirmás que la plata YA ENTRÓ en el saldo del cliente en JUGAYGANA?\n\nSe marca como pagado y NO se manda plata.' : '¿Confirmás que la plata NO ENTRÓ (lo revisaste en el saldo / historial del cliente en JUGAYGANA)?\n\nEl premio queda liberado para acreditarlo de nuevo. Si en realidad había entrado, se pagaría DOS veces.';
+    if (!confirm(q)) return;
+    if (btn) btn.disabled = true;
+    try { const r = await authFetch('/api/admin/sorteos/' + _srtTab + '/pay-resolve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind, periodKey, date, userId, entered: !!entered }) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'error'); showToast(entered ? '✅ Marcado como pagado (sin acreditar de nuevo)' : '↩️ Liberado: ya se puede acreditar', 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); if (btn) btn.disabled = false; loadSorteos(); }
+}
+window.sorteosPayResolve = sorteosPayResolve;
+async function sorteosNudgeRun() {
+    if (!confirm('¿Mandar AHORA el aviso del sorteo (push a quien cargó en 30 días y no se anotó al mensual)?')) return;
+    try { const r = await authFetch('/api/admin/sorteos/nudge/run', { method: 'POST' }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'error'); const x = j.result || {}; showToast('📣 ' + ((x.done || []).join(' + ') || 'nada') + (x.candidates != null ? ' · ' + x.candidates + ' sin anotarse · ' + (x.sent || 0) + ' push' : ''), 'success'); loadSorteos(); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+// #271 (réplica #981): "¿están sirviendo los sorteos?"
+async function sorteosStatsLoad() {
+    const box = document.getElementById('srtStats'); if (!box) return;
+    try {
+        const r = await authFetch('/api/admin/sorteos/stats'); const j = await r.json(); if (!r.ok) throw new Error(j.error || 'error');
+        const n = (x) => Number(x || 0).toLocaleString('es-AR'); const col = { bien: '#16a34a', regular: '#f59e0b', mal: '#ef4444', espera: '#888' };
+        const x = (j.sorteos || []).find((s) => s.key === _srtTab);
+        if (!x) { box.innerHTML = '<small style="color:#888">Este sorteo está apagado.</small>'; return; }
+        const c = x.counts || {}, a = x.avg || { joined: {}, nonJoined: {} };
+        box.innerHTML = '<h3 style="margin:0 0 .4rem">📈 ' + escapeHtml(x.emoji + ' ' + x.title) + ' · <span style="color:' + (col[x.verdict] || '#888') + '">' + escapeHtml(String(x.verdict).toUpperCase()) + '</span></h3><ul style="margin:.2rem 0 .6rem 1.1rem">' + (x.reasons || []).map((t) => '<li>' + escapeHtml(t) + '</li>').join('') + '</ul>' +
+            '<div class="at-kpis">' + _diaKpi('Anotados', n(c.anotados), n(c.joins7) + ' en 7 días') + _diaKpi('Cargaron en el período', n(c.cargadores), c.joinRate != null ? Math.round(c.joinRate * 100) + '% anotados' : '') + _diaKpi('Días con carga (anotados)', (Number(a.joined.days) || 0).toFixed(1), 'no anotados ' + (Number(a.nonJoined.days) || 0).toFixed(1)) + _diaKpi('Tickets 7 días', n(x.tickets.last7), 'antes ' + n(x.tickets.prev7)) + '</div>';
+    } catch (e) { box.innerHTML = '<span style="color:#f87171">' + escapeHtml(e.message) + '</span>'; }
+}
+// #271 (réplica #944): SOPORTE → "🏆 Explicación del sorteo" desde el header del chat.
+async function sorteoExplainFromChat() {
+    const u = window._chatUserInfo; if (!u || u.id !== activeConversationId) return;
+    if (!confirm('¿Mandarle a ' + u.username + ' la explicación del sorteo (con botón para anotarse)?')) return;
+    try { const r = await authFetch('/api/admin/sorteos/explain', { method: 'POST', body: JSON.stringify({ userId: u.id }) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || 'No se pudo enviar'); showToast('🏆 Explicación enviada', 'success'); }
+    catch (e) { showToast(e.message, 'error'); }
+}
+function applySorteoExplainToChatHeader(user) {
+    const btn = document.getElementById('btnSorteoExplain'); if (!btn) return;
+    btn.style.display = (user && user.role === 'user' && _featuresCache && _featuresCache.sorteos === true) ? '' : 'none';
+}
+window.sorteosPay = sorteosPay; window.sorteosNudgeRun = sorteosNudgeRun; window.sorteosStatsLoad = sorteosStatsLoad; window.sorteoExplainFromChat = sorteoExplainFromChat;
+window.loadSorteos = loadSorteos; window.srtTab = srtTab; window.srtSub = srtSub; window.sorteosSave = sorteosSave; window.sorteosSaveForm = sorteosSaveForm; window.sorteosRecalc = sorteosRecalc; window.sorteosDraw = sorteosDraw; window.sorteosPrizeUpload = sorteosPrizeUpload; // #967

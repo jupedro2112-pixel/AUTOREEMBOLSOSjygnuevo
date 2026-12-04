@@ -92,5 +92,7 @@ const bankMovementSchema = new mongoose.Schema({
 
 // Búsqueda de candidatos para matchear con un comprobante.
 bankMovementSchema.index({ direction: 1, matchStatus: 1, amount: 1, createdAt: -1 });
+// #128 (#271c) Sorteos: multicuenta por banco (movimientos de un grupo de clientes).
+bankMovementSchema.index({ matchedUserId: 1, matchStatus: 1 });
 
 module.exports = mongoose.models['BankMovement'] || mongoose.model('BankMovement', bankMovementSchema);

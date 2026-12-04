@@ -76,6 +76,10 @@ VIP.chat = (function () {
             content = content.replace(urlRegex, '<a href="$1" target="_blank" rel="noopener noreferrer" class="chat-link">$1</a>');
             content = content.replace(/\n/g, '<br>');
             contentHtml = `<div style="white-space: pre-wrap;">${content}</div>`;
+            // #128: la explicación del sorteo de Soporte (y el aviso semanal) traen un botón que abre el sorteo (metadata.action 'sorteos').
+            if (!isFromUser && message.metadata && message.metadata.action === 'sorteos') {
+                contentHtml += `<button type="button" class="srt-chat-btn" onclick="if(window.VIP&&VIP.sorteos)VIP.sorteos.open()">${escapeHtml(message.metadata.label || '🏆 Ver el sorteo y anotarme')}</button>`;
+            }
         }
 
         msgDiv.innerHTML = `${contentHtml}<span class="message-time">${time}</span>`;

@@ -116,6 +116,17 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   `_applyGeneralBonusOnDeposit` (crédito verificado aparte; ambiguo = alerta). Si gana, la cascada (bono app / ruleta / historia / lote)
   NO corre ni se consume. Un bono automático NUEVO en la carga tiene que sumarse a `_peekAutoBonusCompetitor` (mismo orden que la
   cascada) y respetar `_gbWin` / `_hgGbWin`. Sin rollover (JUGAYGANA no tiene). Test: `node scripts/test-general-bonus.js`.
+- **Sorteos (#128, réplica #271–#271d de BUFFALOGIROX adaptada a JUGAYGANA):** interruptor `featureFlags.sorteos` (APAGADO de fábrica) +
+  `Config['sorteos'].enabled` (también apagado). Todo el server vive en UN bloque (`// ===== #271 SORTEOS` … `// ===== fin #271 SORTEOS =====`,
+  marcas de la fuente: el test lo corta por ahí): ruta/cron nuevo de sorteos va adentro y respeta `_sorteoGate` / `_sorteosOn()`. Los puntos
+  salen del APOSTADO de JUGAYGANA (`royalty-statistics` → `totalBets`, UNA consulta por jugador): en serie, con tope por pasada
+  (`SORTEO_STATS_MAX`) y en ronda; una consulta que falla NO toca lo guardado — no subir el tope ni paralelizar sin medir. El registro
+  `Config['sorteodraws']` se escribe POR CAMPO y condicional, nunca el objeto entero. **Premios en plata SOLO por
+  `POST /api/admin/sorteos/:key/pay`** (`jugaygana.creditUserBalanceVerified`; acá no hay reference idempotente ni rollover): pago en pasos
+  `sending` (antes de mandar) → `credited` → Transaction `srt-<ref>` → `paid`. Un resultado ambiguo / excepción / intento a medias deja el
+  premio `blocked` (+ `payErr` VERIFICAR + `_alertMoneyAmbiguous`) y SOLO el admin general lo destraba con `…/pay-resolve` ("ya entró" /
+  "no entró"). No agregar reintentos automáticos, no marcar `credited` sin confirmación, no soltar `sending` salvo rechazo limpio. Detalle en
+  `docs/ARCHITECTURE.md` §13. Tests: `node scripts/test-sorteos-{rules,server,front}.js`.
 - **Multi-instancia (AWS EB):** los crons son `setInterval` en CADA instancia; su
   idempotencia depende de índices únicos (EncuestaFire.slotKey, InactividadFire.fireKey,
   HgcashCharge.chargeKey, DailyRouletteSpin userId+dateKey). No quitar esos índices.
@@ -127,7 +138,7 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   HTML nuevo + JS viejo cacheado). Detalle completo en `docs/ARCHITECTURE.md` §7.
 
 - **Interruptores de funciones (#115, réplica de PICA ROJA vía CARGASGIROX):** `src/services/featureFlags.js`
-  → `Config['features']` `{datosIa, fraudRadar, notifCenter, autopilot, stories, legacyNotifs}`, **todo OFF por
+  → `Config['features']` `{datosIa, fraudRadar, notifCenter, autopilot, stories, legacyNotifs, sorteos}`, **todo OFF por
   default**, se prende desde COMANDOS → "🧩 Funciones". Toda ruta/cron de esas funciones consulta
   `featureFlags.isOn()` (404 `FEATURE_OFF` / no-op). `legacyNotifs` gatea el sistema de notificaciones automáticas
   ANTERIOR (reglas, encuesta, `_runDueSchedules`); lo manual no depende de él. Registro:
