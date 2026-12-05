@@ -47,6 +47,8 @@ const promoBonusSchema = new mongoose.Schema({
   // #CAP tope propio del % (copiado del lote al activar): null = tope global.
   capARS:       { type: Number, default: null },
   capExcessPct: { type: Number, default: null },
+  // OJO (#129c): `rolloverX` NO se declara acá a propósito (igual que AUTOREEMBOLSOSjygactivo): el % automático de un lote
+  // entra en jugaygana.io con el rollover del tipo 'bonoAuto' de COMANDOS. Declararlo lo dejaría en 0 (el panel manda 0): decisión del owner.
   usesCount:    { type: Number, default: 0 },
   usesTotalBonus: { type: Number, default: 0 },
   sourceRuleName: { type: String, default: null },

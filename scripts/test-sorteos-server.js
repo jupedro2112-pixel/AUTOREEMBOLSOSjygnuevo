@@ -67,6 +67,26 @@ const jugaygana = { errToString: (e) => (typeof e === 'string' ? e : (e && e.mes
     if (mode === 'ambiguous') return { success: false, ambiguous: true, error: 'JUGAYGANA no confirmó el crédito (HTML/Cloudflare) y no se pudo verificar por saldo' };
     if (mode === 'throw') throw new Error('socket hang up');
     store.credits.push({ username, amount, jgId }); return mode === 'balance' ? { success: true, verifiedByBalance: true, data: { verifiedByBalance: true } } : { success: true, data: { transfer_id: 'tr-' + store.credits.length } }; } };
+// #129b jugaygana.io simulada + fachada. `px.stats(username, from, to)` = { wagered, bonusGranted } del rango; `px.credit` = modos del
+// próximo crédito ('ambiguous' · 'reject' · 'throw'; sin modo = OK); la reference deduplica (`duplicate:true`, no vuelve a acreditar).
+const px = { flow: 0, cutoff: false, wouldMigrate: false, statCalls: [], statsDown: false, stats: null, credit: [], credits: [], refs: new Map(), creditCalls: 0, facade: [] };
+const plat = {
+  readsOldPlay: (u, from) => { if (!u || px.cutoff) return false; if (u.jugayganaUserId == null) return false; const m = u.platformMigratedAt ? new Date(u.platformMigratedAt) : null; return !m || new Date(from) < m; },
+  wouldMigrate: async () => px.wouldMigrate,
+  getPartnerPlayStats: async (names, from, to, label) => { px.statCalls.push({ names: names.slice(), from, to, label }); if (px.statsDown) return { success: false, error: 'HTTP 503', players: {} }; const players = {}; for (const n of names) { const v = px.stats ? px.stats(n, from, to) : null; if (v) players[n] = v; } return { success: true, players }; },
+  creditUserBalanceVerified: async (username, amount, jgId, opts) => {
+    px.facade.push({ username, amount, jgId, opts }); const u = users.find((x) => x.username === username);
+    if (u && u.platformMigrating === true) return { success: false, error: 'La cuenta se está actualizando', code: 'migrating', migrating: true };
+    if (!u || u.platform !== 'partner') { if (!(opts && opts.noRetryAfterAmbiguous === true)) throw new Error('un premio SIEMPRE pide noRetryAfterAmbiguous'); return jugaygana.creditUserBalanceVerified(username, amount, jgId, { noRetryAfterAmbiguous: true }); }
+    px.creditCalls++; const mode = px.credit.shift() || 'ok';
+    if (mode === 'throw') throw new Error('socket hang up');
+    if (mode === 'ambiguous') return { success: false, ambiguous: true, platform: 'partner', code: 'unknown', error: 'jugaygana.io no confirmó el crédito' };
+    if (mode === 'reject') return { success: false, platform: 'partner', code: 'player_blocked', httpStatus: 422, error: 'Jugador bloqueado' };
+    const ref = opts && opts.reference; if (!ref) throw new Error('premio en jugaygana.io SIN reference');
+    if (px.refs.has(ref)) return { success: true, duplicate: true, platform: 'partner', creditedAs: 'bonus', rolloverApplied: px.flow, data: {} };
+    px.refs.set(ref, amount); px.credits.push({ username, amount, ref, description: opts.description, rolloverFlow: opts.rolloverFlow });
+    return Object.assign({ success: true, duplicate: false, platform: 'partner', creditedAs: px.flow > 0 ? 'bonus' : 'wager', rolloverApplied: px.flow, data: {} }, mode === 'merge' ? { mergedOld: 4000, mergedTotal: amount + 4000 } : {});
+  } };
 // Config: documentos { key → value } con updates por campo (`value.a.b`), condiciones ($exists / null / igualdad, también dentro de arrays) como Mongo.
 const vals = (o, path) => path.split('.').reduce((acc, p) => acc.flatMap((v) => (v == null ? [undefined] : Array.isArray(v) ? v.map((x) => (x == null ? undefined : x[p])) : [v[p]])), [o]);
 const setPath = (o, path, val) => { const ps = path.split('.'); let cur = o; for (let i = 0; i < ps.length - 1; i++) { if (cur[ps[i]] == null || typeof cur[ps[i]] !== 'object') cur[ps[i]] = {}; cur = cur[ps[i]]; } cur[ps[ps.length - 1]] = val; };
@@ -99,6 +119,12 @@ const ctx = { require: (p) => { if (p.endsWith('SorteoEntry')) return SorteoEntr
   renderSystemCommand: async (name, fb, vars) => String(fb).replace(/\{(\w+)\}/g, (m, k) => (vars && k in vars ? String(vars[k]) : m)),
   Message: { create: async (d) => { store.msgs.push({ to: d.receiverId, content: d.content, o: { metadata: d.metadata } }); return Object.assign({ timestamp: new Date() }, d); } },
   io: { to: () => ({ emit() {} }) }, notifyAdmins() {}, sendPushIfOffline: async () => ({ sent: 0 }),
+  // #129b (mudanza): la plata de los premios va por la FACHADA. Doble de `plat`: rutea por `User.platform` como la real — usuario de
+  // la vieja ⇒ `jugaygana.creditUserBalanceVerified(usuario, monto, id, { noRetryAfterAmbiguous:true })` (el doble de siempre); mudado ⇒
+  // `px` (jugaygana.io simulada, con reference idempotente); con candado de mudanza ⇒ `code:'migrating'` sin tocar nada.
+  plat, _giftMetaFields: (r) => { if (!r || !r.success || r.platform !== 'partner') return {}; if (r.mergedOld) return { creditedAs: 'bonus', mergedBonus: Number(r.mergedOld) }; if (r.creditedAs !== 'wager' && r.creditedAs !== 'deposit') return {}; return { creditedAs: r.creditedAs }; },
+  _rollNote: (c) => { const x = Math.round(Number(c && c.rolloverApplied) || 0); return x > 0 ? (c.mergedTotal ? ' Se sumó al bono que ya tenías: bono de $' + c.mergedTotal + ' con rollover x' + x + '.' : ' Entra como bono con rollover x' + x + '.') : ''; },
+  getGiftRollover: async () => ({ flows: [{ key: 'sorteo', x: px.flow, effective: px.flow }] }),
   referralRevenueService: jg, resolveJugayganaUserId: async () => { throw new Error('los sorteos NO usan resolveJugayganaUserId (#128c): usan jugaygana.lookupUserOrError'); }, jugaygana,
   getHgcashConfig: async () => ({ accountName: 'CUENTA HG SRL' }), _fpCuitOf: (a) => a.cuit || null,
   _alertMoneyAmbiguous: async (ctxName, userId, username, amount, err) => { store.alerts.push({ ctx: ctxName, userId, username, amount, err }); },
@@ -562,5 +588,177 @@ const recalc = async (rq) => { const r = await call('POST /api/admin/sorteos/rec
   r = await call('GET /api/admin/sorteos/diag'); assert.strictEqual(r.status, 404, 'diag liviano: también detrás del interruptor'); flags.sorteos = true; r = await call('GET /api/admin/sorteos/diag'); assert.ok(r.out.diag && r.out.diag.runs && !r.out.sorteos); flags.sorteos = false;
   console.log('✔ #128c: búsqueda del id tri-estado (M1) · ENTRÓ no se libera (B1) · latido del pago (B2) · sesión inválida tras intento dudoso (B3) · "hasta ayer" (B4) · lock por tiempo (B5) · sin sesión corta, premio ≠ regalo, diag liviano (B6)');
   console.log('✔ JUGAYGANA caída: puntajes intactos · apagar de nuevo: off');
+  // ================= #129b MUDANZA: jugadores MUDADOS a jugaygana.io (y los de la vieja EXACTAMENTE igual) =================
+  { flags.sorteos = true; at('2027-03-10T15:00:00Z'); // miércoles 12:00 ART, mensual 2027-03 en curso (ayer = 2027-03-09)
+    users.length = 0; users.push(
+      { id: 'v1', username: 'viejo1', role: 'user', jugayganaUserId: 201, fcmTokens: [] },
+      { id: 'm1', username: 'mudado1', role: 'user', jugayganaUserId: 202, platform: 'partner', platformMigratedAt: new RealDate('2027-03-05T12:00:00Z'), fcmTokens: [] },
+      { id: 'n1', username: 'nacido1', role: 'user', platform: 'partner', fcmTokens: [] }, // NACIÓ en jugaygana.io: sin jugayganaUserId
+      { id: 'g1', username: 'mudandose', role: 'user', jugayganaUserId: 204, platformMigrating: true, fcmTokens: [] },
+      { id: 'm0', username: 'mudadoantes', role: 'user', jugayganaUserId: 205, platform: 'partner', platformMigratedAt: new RealDate('2027-02-10T12:00:00Z'), fcmTokens: [] });
+    DEPS.length = 0; for (const u of users) DEPS.push({ _id: u.id, n: 2, total: 100000, first: new RealDate('2027-03-02T15:00:00Z'), username: u.username });
+    DAYS.length = 0; GIFTS.length = 0; store.scores = []; store.tickets = []; store.entries = [{ key: 'mensual', userId: 'm1', joinedAt: new RealDate('2027-03-03T12:00:00Z') }, { key: 'mensual', userId: 'g1', joinedAt: new RealDate('2027-03-03T12:00:00Z') }];
+    const isY = (to) => new RealDate(to).getTime() < RealDate.parse('2027-03-10T03:00:00Z'); const S = (id, pk) => store.scores.find((s) => s.key === 'mensual' && s.periodKey === (pk || '2027-03') && s.userId === id);
+    const oldBets = { viejo1: 400000, mudado1: 300000, mudandose: 70000 }; jg.failFor = new Set(); jg.zeroFor = new Set(); jg.noTotals = false; jg.down = false; jg.noSession = false; jg.lookupErr = false; jg.onAsk = null;
+    jg.bets = (u, from, to) => (u === 'viejo1' && isY(to) ? 250000 : (oldBets[u] || 0));
+    const newY = { mudado1: { wagered: 150000, bonusGranted: 0 }, nacido1: { wagered: 50000, bonusGranted: 0 } }; const newN = { mudado1: { wagered: 200000, bonusGranted: 20000 }, nacido1: { wagered: 80000, bonusGranted: 0 }, mudadoantes: { wagered: 10000, bonusGranted: 0 } };
+    px.stats = (n, from, to) => (isY(to) ? newY[n] : newN[n]) || null;
+    const tick = async () => { const t = await ctx._sorteoTick({ manual: true }); assert.ok(t && t.ok, 'pasada: ' + JSON.stringify(t)); return store.config.sorteodiag; };
+    let a0 = jg.asked.length, rs0 = jg.resolves; let dg = await tick(); let asked = jg.asked.slice(a0);
+    // la vieja: viejo1 como siempre ("hasta ayer" + "hasta ahora"); mudado1 UNA lectura final (sin "hasta ayer"); nadie más
+    assert.deepStrictEqual(asked.map((x) => x.username).sort(), ['mudado1', 'viejo1', 'viejo1'], 'a la vieja sólo se le pregunta por el de la vieja y por el tramo viejo del que se mudó dentro del período: ' + JSON.stringify(asked.map((x) => x.username)));
+    assert.strictEqual(asked.find((x) => x.username === 'mudado1').jgId, 202); assert.strictEqual(jg.resolves, rs0, 'a un NACIDO en jugaygana.io (sin id de la vieja) NO se le busca el id en JUGAYGANA');
+    // jugaygana.io: por LOTE (2 consultas: período + "hasta ayer"), con los 3 mudados y sin el de la vieja ni el que se está mudando
+    assert.strictEqual(px.statCalls.length, 2); for (const c of px.statCalls) { assert.deepStrictEqual([...c.names].sort(), ['mudado1', 'mudadoantes', 'nacido1']); assert.strictEqual(c.label, 'sorteo'); assert.strictEqual(new RealDate(c.from).toISOString(), '2027-03-01T03:00:00.000Z'); }
+    assert.ok(isY(px.statCalls[1].to) && !isY(px.statCalls[0].to));
+    let s = S('v1'); assert.ok(s.wagered === 400000 && s.stat == null && s.cum['2027-03-09'] === 250000 && s.cum['2027-03-10'] === 400000 && s.noJg === false, 'el de la vieja: igual que siempre, sin `stat`: ' + JSON.stringify(s));
+    s = S('m1'); assert.deepStrictEqual(JSON.parse(JSON.stringify(s.stat)), { plat: 'partner', oldWag: 300000, oldFinal: true, oldTryAt: new RealDate('2027-03-10T15:00:00Z').toISOString(), oldFails: 0, newWag: 200000, bonusApi: 20000 });
+    assert.ok(s.wagered === 500000 && s.cum['2027-03-09'] === 450000 && s.cum['2027-03-10'] === 500000, 'mudado a mitad del período: vieja 300.000 + nueva 200.000 (ayer: 300.000 + 150.000): ' + JSON.stringify(s.cum));
+    assert.ok(Math.abs(s.realShare - 100000 / 120000) < 1e-3 && s.joined === true, 'bonos que no suman: los que informa jugaygana.io (20.000): ' + s.realShare);
+    s = S('n1'); assert.ok(s.wagered === 80000 && s.stat.oldFinal === true && s.stat.oldWag === 0 && s.noJg === false && s.cum['2027-03-09'] === 50000, 'nacido en jugaygana.io: sólo la nueva, no queda como "sin id"');
+    s = S('m0'); assert.ok(s.wagered === 10000 && s.stat.oldFinal === true && s.stat.oldWag === 0, 'mudado ANTES del período: la vieja ni se consulta');
+    s = S('g1'); assert.ok(s && s.wagered === 0 && s.stat == null && !s.statAt, 'mudándose AHORA: no se lee nada en esta pasada (queda con lo guardado)');
+    assert.ok(dg.runs.mensual.stats.partner === 3 && dg.runs.mensual.stats.migrating === 1 && dg.stats.partner.asked === 2 && dg.stats.partner.ok === 3 && dg.stats.partner.fail === 0, JSON.stringify(dg.runs.mensual.stats));
+    // regalos de la app con resto UNIFICADO (#222): la cifra de la API trae 15.000 contados de más ⇒ cuenta max(20.000 − 15.000, 5.000)
+    GIFTS.push({ _id: { u: 'm1', n: 'mudado1' }, total: 5000, merged: 15000 }, { _id: { u: 'v1', n: 'viejo1' }, total: 25000, merged: 0 });
+    // 2 h después: el de la vieja SE MUDA (jugó un poco más antes de mudarse); jugaygana.io informa MENOS para mudado1 (no puede bajar)
+    at('2027-03-10T17:00:00Z'); Object.assign(users[0], { platform: 'partner', platformMigratedAt: new RealDate('2027-03-10T16:30:00Z') });
+    newN.mudado1 = { wagered: 120000, bonusGranted: 20000 }; newN.viejo1 = { wagered: 30000, bonusGranted: 0 }; oldBets.viejo1 = 100000; // lectura final de la vieja que da MENOS que lo guardado ⇒ fallida
+    a0 = jg.asked.length; px.statCalls.length = 0; dg = await tick(); asked = jg.asked.slice(a0);
+    // #129d (B7): se mudó hace 30 min ⇒ la lectura FINAL de la vieja todavía NO se pide (no antes de SORTEO_FINAL_AFTER_H = 3 h desde la
+    // mudanza: lo último que jugó antes de mudarse tarda en figurar). Queda con lo último leído y `oldFinal` en false, sin intento contado.
+    assert.deepStrictEqual(asked.map((x) => x.username), [], 'recién mudado (30 min): todavía no se pide la lectura final de la vieja'); assert.strictEqual(px.statCalls.length, 1, 'ya leídos hoy: sin "hasta ayer"'); assert.ok(px.statCalls[0].names.includes('viejo1'));
+    s = S('v1'); assert.ok(s.stat.plat === 'partner' && s.stat.oldWag === 400000 && s.stat.oldFinal === false && s.stat.oldFails === 0 && !s.stat.oldTryAt && s.stat.newWag === 30000 && s.wagered === 430000, 'recién mudado: queda lo último leído de la vieja + lo de la nueva, sin lectura final todavía: ' + JSON.stringify(s.stat));
+    assert.ok(Math.abs(s.realShare - 100000 / 125000) < 1e-3, 'recién mudado: regalos de la app (25.000) si son más que los de la API');
+    s = S('m1'); assert.ok(s.stat.newWag === 200000 && s.wagered === 500000, 'lo apostado en jugaygana.io tampoco baja'); assert.ok(Math.abs(s.realShare - 100000 / 105000) < 1e-3, 'unificado: ' + s.realShare);
+    // #129d (B7): 2 h 50 min después de la mudanza sigue siendo pronto; a las 3 h 10 min SÍ: UNA lectura final de la vieja (mudado1 ya
+    // la tiene: no se repite). Da MENOS que lo guardado ⇒ fallida (el acumulado no puede bajar).
+    at('2027-03-10T19:20:00Z'); a0 = jg.asked.length; await tick(); assert.strictEqual(jg.asked.length, a0, 'a 2 h 50 min de la mudanza todavía no se pide la lectura final de la vieja');
+    at('2027-03-10T19:40:00Z'); a0 = jg.asked.length; await tick(); asked = jg.asked.slice(a0);
+    assert.deepStrictEqual(asked.map((x) => x.username), ['viejo1'], 'pasadas 3 h de la mudanza: UNA lectura final de la vieja (mudado1 ya la tiene: no se repite)');
+    s = S('v1'); assert.ok(s.stat.plat === 'partner' && s.stat.oldWag === 400000 && s.stat.oldFinal === false && s.stat.oldFails === 1 && s.stat.newWag === 30000 && s.wagered === 430000, 'lo apostado en la vieja NUNCA baja: una lectura menor es fallida (queda lo último leído) + lo de la nueva: ' + JSON.stringify(s.stat));
+    // 20 min después: el tramo viejo de viejo1 se intentó hace menos de 45 min ⇒ no se repite; a 70 min sí, y ahora da más ⇒ lectura final
+    at('2027-03-10T20:00:00Z'); a0 = jg.asked.length; await tick(); assert.strictEqual(jg.asked.length, a0, 'mismo freno de 45 min que la cola de siempre');
+    at('2027-03-10T20:50:00Z'); oldBets.viejo1 = 450000; a0 = jg.asked.length; await tick(); assert.strictEqual(jg.asked.length, a0 + 1);
+    s = S('v1'); assert.ok(s.stat.oldWag === 450000 && s.stat.oldFinal === true && s.stat.oldFails === 0 && s.wagered === 480000 && s.cum['2027-03-10'] === 480000, JSON.stringify(s.stat));
+    at('2027-03-10T21:10:00Z'); a0 = jg.asked.length; await tick(); assert.strictEqual(jg.asked.length, a0, 'con la lectura final hecha, la vieja no se consulta más para un mudado');
+    // jugaygana.io caída: nada se toca
+    at('2027-03-10T21:25:00Z'); px.statsDown = true; const snap = JSON.stringify(['v1', 'm1', 'n1', 'm0'].map((id) => [S(id).wagered, S(id).cum, S(id).stat, S(id).points]));
+    dg = await tick(); px.statsDown = false; assert.strictEqual(JSON.stringify(['v1', 'm1', 'n1', 'm0'].map((id) => [S(id).wagered, S(id).cum, S(id).stat, S(id).points])), snap, 'jugaygana.io caída: puntajes intactos');
+    assert.ok(dg.stats.partner.fail === 4 && /jugaygana\.io/.test(dg.stats.partner.lastError) && /jugaygana\.io no respondió/.test(dg.runs.mensual.warn), JSON.stringify(dg.stats.partner) + ' ' + dg.runs.mensual.warn);
+    // CORTE FIJO (1-ene-2027, `plat.readsOldPlay`): un mudado dentro del período ya NO lee la vieja; queda lo que se le había contado
+    at('2027-03-10T21:40:00Z'); px.cutoff = true; users.push({ id: 't1', username: 'tardio', role: 'user', jugayganaUserId: 208, platform: 'partner', platformMigratedAt: new RealDate('2027-03-09T12:00:00Z'), fcmTokens: [] });
+    DEPS.push({ _id: 't1', n: 1, total: 50000, first: new RealDate('2027-03-02T15:00:00Z'), username: 'tardio' }); store.scores.push({ key: 'mensual', periodKey: '2027-03', userId: 't1', username: 'tardio', points: 0, cum: { '2027-03-08': 90000 }, statAt: new RealDate('2027-03-08T15:00:00Z'), statUntil: new RealDate('2027-03-08T15:00:00Z') });
+    newN.tardio = { wagered: 5000, bonusGranted: 0 }; newY.tardio = { wagered: 1000, bonusGranted: 0 }; a0 = jg.asked.length; await tick(); assert.strictEqual(jg.asked.length, a0, 'desde el corte la vieja no se consulta para un mudado');
+    s = S('t1'); assert.ok(s.stat.oldFinal === true && s.stat.oldWag === 90000 && s.wagered === 95000 && s.cum['2027-03-09'] === 91000, 'queda lo ya contado de la vieja + la nueva: ' + JSON.stringify([s.stat, s.cum])); px.cutoff = false;
+    // CIERRE: la huella del 1° premio espera a un ANOTADO que se está mudando; cuando termina de mudarse se le lee (vieja + nueva) y deja de esperar
+    at('2027-04-01T07:30:00Z'); a0 = jg.asked.length; dg = await tick();
+    assert.ok(dg.runs['mensual:prev'] && dg.runs['mensual:prev'].pendingFinal === 1 && dg.runs['mensual:prev'].holdMain === true, 'anotado mudándose ⇒ la huella espera: ' + JSON.stringify(dg.runs['mensual:prev']));
+    assert.ok(S('m1').statUntil.getTime() >= RealDate.parse('2027-04-01T02:59:59Z') && !jg.asked.slice(a0).some((x) => x.username === 'mudandose'));
+    assert.strictEqual(await ctx._sorteoPendingFinal('mensual', R.periodOfKey(R.normalize(store.config.sorteos).mensual, '2027-03', fixed)), 1);
+    Object.assign(users.find((u) => u.id === 'g1'), { platformMigrating: false, platform: 'partner', platformMigratedAt: new RealDate('2027-04-01T08:00:00Z') }); newN.mudandose = { wagered: 0, bonusGranted: 0 };
+    // #129e (matiz de B7) — dos que se mudan DESPUÉS del cierre (2027-04-01T03:00Z):
+    //   · `yafinal1` ya tenía su lectura FINAL de la vieja (tomada a las 06:30, más de 3 h después del cierre) ⇒ al mudarse NO hace
+    //     falta otra lectura de la vieja: no se le pregunta nunca más y no vuelve a frenar la huella;
+    //   · `tope1` (sin lectura final, no anotado) se mudó a las 08:30 ⇒ la espera "3 h desde la mudanza" (hasta 11:30) tiene TOPE
+    //     TOTAL a 6 h del cierre (09:00): a las 11:10 ya se le lee (antes del #129e, recién después de las 11:30).
+    users.push({ id: 'y1', username: 'yafinal1', role: 'user', jugayganaUserId: 221, platform: 'partner', platformMigratedAt: new RealDate('2027-04-01T08:10:00Z'), fcmTokens: [] },
+      { id: 'c1', username: 'tope1', role: 'user', jugayganaUserId: 222, platform: 'partner', platformMigratedAt: new RealDate('2027-04-01T08:30:00Z'), fcmTokens: [] });
+    DEPS.push({ _id: 'y1', n: 1, total: 50000, first: new RealDate('2027-03-02T15:00:00Z'), username: 'yafinal1' }, { _id: 'c1', n: 1, total: 50000, first: new RealDate('2027-03-02T15:00:00Z'), username: 'tope1' });
+    store.entries.push({ key: 'mensual', userId: 'y1', joinedAt: new RealDate('2027-03-03T12:00:00Z') });
+    store.scores.push({ key: 'mensual', periodKey: '2027-03', userId: 'y1', username: 'yafinal1', points: 0, joined: true, deposits: 1, cum: { '2027-03-31': 40000 }, statAt: new RealDate('2027-04-01T06:30:00Z'), statUntil: new RealDate('2027-04-01T02:59:59.999Z') });
+    oldBets.tope1 = 25000; const askedB7 = jg.asked.length;
+    // #129d (B7): a 40 min de mudarse todavía NO se toma su lectura final de la vieja (la huella lo sigue esperando); pasadas 3 h, sí.
+    at('2027-04-01T08:40:00Z'); a0 = jg.asked.length; dg = await tick();
+    assert.ok(!jg.asked.slice(a0).some((x) => x.username === 'tope1'), '#129e: a 10 min de mudarse (y antes del tope de 6 h desde el cierre) todavía no se lee');
+    s = S('y1'); assert.ok(s && s.stat && s.stat.plat === 'partner' && s.stat.oldFinal === true && s.stat.oldWag === 40000, '#129e: mudado después del cierre con lectura final previa ⇒ su parte vieja queda FINAL con lo ya leído: ' + JSON.stringify(s && s.stat)); assert.ok(!jg.asked.slice(a0).some((x) => x.username === 'mudandose'), 'recién mudado: su tramo viejo todavía no se lee');
+    assert.strictEqual(await ctx._sorteoPendingFinal('mensual', R.periodOfKey(R.normalize(store.config.sorteos).mensual, '2027-03', fixed)), 1, 'la huella lo sigue esperando');
+    // (el reloj queda 2 h 30 más tarde que antes del #129d: las horas fijas de las pruebas de premios de abajo se corrieron lo mismo)
+    at('2027-04-01T11:10:00Z'); a0 = jg.asked.length; dg = await tick(); assert.ok(jg.asked.slice(a0).some((x) => x.username === 'mudandose' && x.jgId === 204), 'ya mudado (hace más de 3 h): se lee su tramo viejo');
+    assert.ok(jg.asked.slice(a0).some((x) => x.username === 'tope1' && x.jgId === 222), '#129e: mudado a las 08:30 (después del cierre) ⇒ a las 11:10 ya se le lee: el tope total es 6 h desde el cierre, no 3 h desde CADA mudanza');
+    assert.ok(!jg.asked.slice(askedB7).some((x) => x.username === 'yafinal1' && new RealDate(x.from).toISOString() === '2027-03-01T03:00:00.000Z'), '#129e: al que ya tenía la lectura final de la vieja NO se le vuelve a preguntar por el período CERRADO por haberse mudado después del cierre (por el período nuevo, abril, sí: es otra lectura)');
+    s = S('c1'); assert.ok(s.stat.oldFinal === true && s.stat.oldWag === 25000, JSON.stringify(s.stat));
+    s = S('g1'); assert.ok(s.stat.plat === 'partner' && s.stat.oldWag === 70000 && s.stat.oldFinal === true && s.wagered === 70000, JSON.stringify(s.stat));
+    assert.strictEqual(await ctx._sorteoPendingFinal('mensual', R.periodOfKey(R.normalize(store.config.sorteos).mensual, '2027-03', fixed)), 0, 'todos los anotados con lectura final'); assert.ok(!dg.runs['mensual:prev'].holdMain);
+    console.log('✔ #129b lo apostado con MUDADOS: vieja + nueva · nacido en jugaygana.io sin "sin id" · mudándose no se lee · nunca baja · lote caído no toca nada · corte fijo · la huella espera al que se muda');
+
+    // ---- PREMIOS EN PLATA por la fachada (reference fija, rollover `sorteo`, duplicate, ambiguous, migrating)
+    const dkP = 'mensual:2027-01'; const mkReq = (userId) => ({ params: { key: 'mensual' }, body: { kind: 'extra', periodKey: '2027-01', userId } }); const DP = () => store.config.sorteodraws[dkP];
+    const pay = (id) => call('POST /api/admin/sorteos/:key/pay', mkReq(id)); const res2 = (id, entered) => call('POST /api/admin/sorteos/:key/pay-resolve', Object.assign(mkReq(id), { body: Object.assign({}, mkReq(id).body, { entered }) }));
+    users.push({ id: 'v9', username: 'viejo9', role: 'user', jugayganaUserId: 209, fcmTokens: [] }, { id: 'd1', username: 'duplicado1', role: 'user', platform: 'partner', fcmTokens: [] }, { id: 'r1', username: 'rechazado1', role: 'user', platform: 'partner', fcmTokens: [] }, { id: 'e1', username: 'entro1', role: 'user', platform: 'partner', fcmTokens: [] }, { id: 'q1', username: 'unificado1', role: 'user', platform: 'partner', fcmTokens: [] });
+    Object.assign(users.find((u) => u.id === 'g1'), { platformMigrating: true, platform: 'jugaygana' });
+    store.config.sorteodraws[dkP] = { revealedAt: new RealDate('2027-02-05T15:00:00Z').toISOString(), title: 'SORTEO EXTRA', winners: ['m1', 'n1', 'g1', 'v9', 'd1', 'r1', 'e1', 'q1'].map((id) => ({ userId: id, username: users.find((u) => u.id === id).username, amount: 30000 })) };
+    store.txs = []; store.alerts = []; store.credits = []; jg.credit = []; px.credit = []; px.credits = []; px.refs = new Map(); px.facade = []; px.flow = 5; const jc0 = jg.creditCalls;
+    // (a) mudado: por la fachada, a jugaygana.io, con reference FIJA + flujo `sorteo` + descripción con el TIPO; nada a la vieja
+    r = await pay('m1'); assert.ok(r.status === 200 && r.out.success && r.out.paid.platform === 'partner' && r.out.paid.rolloverApplied === 5, JSON.stringify(r.out));
+    assert.strictEqual(jg.creditCalls, jc0, 'a un mudado NO se le acredita en la JUGAYGANA vieja'); assert.strictEqual(px.credits.length, 1);
+    assert.ok(px.credits[0].username === 'mudado1' && px.credits[0].amount === 30000 && px.credits[0].ref === 'vip-srt-mensual-2027-01-x-m1' && px.credits[0].rolloverFlow === 'sorteo' && /^REGALO — Premio del sorteo — /.test(px.credits[0].description), JSON.stringify(px.credits[0]));
+    assert.ok(px.facade[0].opts.noRetryAfterAmbiguous === true && px.facade[0].opts.reference === px.credits[0].ref && px.facade[0].jgId === 202);
+    assert.ok(DP().credited.m1.platform === 'partner' && DP().credited.m1.rolloverApplied === 5 && !(DP().sending || {}).m1 && DP().paid.m1);
+    let tx = store.txs.find((t) => t.id === 'srt-vip-srt-mensual-2027-01-x-m1'); assert.ok(tx && tx.amount === 30000 && tx.metadata.platform === 'partner' && tx.metadata.rolloverApplied === 5 && tx.metadata.source === 'sorteo_prize');
+    assert.ok(/rollover x5/.test(store.msgs[store.msgs.length - 1].content) && store.msgs[store.msgs.length - 1].to === 'm1', 'el aviso al cliente dice el rollover REAL: ' + store.msgs[store.msgs.length - 1].content);
+    r = await pay('m1'); assert.ok(r.out.alreadyPaid && px.credits.length === 1 && px.creditCalls === 1, 'doble click: no vuelve a la plataforma');
+    // (b) de la vieja: el camino de siempre (creditUserBalanceVerified con noRetryAfterAmbiguous), sin campos de plataforma ni nota de rollover
+    r = await pay('v9'); assert.ok(r.out.success && r.out.paid.platform === undefined && r.out.paid.rolloverApplied === undefined, JSON.stringify(r.out.paid)); assert.strictEqual(jg.creditCalls, jc0 + 1);
+    assert.ok(store.credits.length === 1 && store.credits[0].username === 'viejo9' && store.credits[0].jgId === 209 && px.credits.length === 1); assert.ok(!('platform' in DP().credited.v9) && !/rollover/i.test(store.msgs[store.msgs.length - 1].content));
+    tx = store.txs.find((t) => t.id === 'srt-vip-srt-mensual-2027-01-x-v9'); assert.deepStrictEqual(Object.keys(tx.metadata).sort(), ['date', 'kind', 'periodKey', 'resolved', 'sorteo', 'sorteoRef', 'source', 'verifiedByBalance'], 'Transaction de un premio de la vieja: la metadata de siempre');
+    // (c) cuenta MUDÁNDOSE: no se manda ni se anota nada; falla común (no queda bloqueado ni alerta). Y si el candado lo ve recién la fachada, igual.
+    const al0 = store.alerts.length; let f0 = px.facade.length; r = await pay('g1'); assert.ok(r.status === 502 && r.out.code === 'migrating' && px.facade.length === f0, JSON.stringify(r.out));
+    assert.ok(!(DP().sending || {}).g1 && !(DP().blocked || {}).g1 && !(DP().credited || {}).g1 && DP().payErr.g1 && !DP().payErr.g1.verify && store.alerts.length === al0, 'migrating: sin intento, sin bloqueo, sin alerta');
+    { const g = users.find((u) => u.id === 'g1'); const realFind = User.findOne; let first = true; // el server lo lee SIN candado y la fachada (que rutea después) ya lo ve mudándose
+      User.findOne = (f) => (f.id === 'g1' && first ? (first = false, q(() => Object.assign({}, g, { platformMigrating: false }))) : realFind(f));
+      f0 = px.facade.length; r = await pay('g1'); User.findOne = realFind; assert.ok(r.status === 502 && r.out.code === 'migrating' && px.facade.length === f0 + 1, JSON.stringify(r.out));
+      assert.ok(!(DP().sending || {}).g1 && !(DP().blocked || {}).g1 && store.alerts.length === al0 && jg.creditCalls === jc0 + 1 && px.creditCalls === 1, '`code:migrating` de la fachada: se suelta `sending`, NO es un premio dudoso'); }
+    Object.assign(users.find((u) => u.id === 'g1'), { platformMigrating: false, platform: 'partner' }); r = await pay('g1'); assert.ok(r.out.success && r.out.paid.platform === 'partner', 'terminada la mudanza se paga en la plataforma nueva');
+    // (d) rechazo EXPLÍCITO de jugaygana.io ⇒ limpio: se suelta y se puede reintentar
+    px.credit = ['reject']; r = await pay('r1'); assert.ok(r.status === 502 && /NO se mandó nada/.test(r.out.error) && /Jugador bloqueado/.test(r.out.error) && !(DP().sending || {}).r1 && !(DP().blocked || {}).r1 && store.alerts.length === al0, JSON.stringify(r.out));
+    r = await pay('r1'); assert.ok(r.out.success);
+    // (e) AMBIGUO en jugaygana.io ⇒ BLOQUEADO con la plataforma del intento; no se reintenta; "no entró" recién a los 20 min
+    px.credit = ['ambiguous']; let c0 = px.creditCalls; r = await pay('n1'); assert.ok(r.status === 409 && r.out.code === 'PRIZE_BLOCKED' && /jugaygana\.io/.test(r.out.error), JSON.stringify(r.out));
+    assert.ok(DP().blocked.n1.platform === 'partner' && DP().blocked.n1.rollAsk === 5 && DP().sending.n1.platform === 'partner' && !(DP().credited || {}).n1 && /VERIFICAR en jugaygana\.io/.test(DP().payErr.n1.error));
+    assert.ok(store.alerts.length === al0 + 1 && /jugaygana\.io \(plataforma NUEVA\): verificar AHÍ/.test(store.alerts[al0].ctx), store.alerts[al0].ctx);
+    r = await pay('n1'); assert.ok(r.status === 409 && px.creditCalls === c0 + 1 && /jugaygana\.io/.test(r.out.error), 'bloqueado: no se vuelve a llamar');
+    r = await call('GET /api/admin/sorteos'); assert.ok(r.out.holdUsers && r.out.holdUsers.n1 && r.out.holdUsers.n1.platform === 'partner' && r.out.holdUsers.n1.migrating === false && r.out.prizeRollover === 5, 'el panel recibe la plataforma actual del cliente trabado y el rollover de premios: ' + JSON.stringify(r.out.holdUsers));
+    r = await res2('n1', false); assert.ok(r.status === 409 && r.out.code === 'SENDING_FRESH', 'la espera de 20 min vale igual en jugaygana.io');
+    at('2027-04-01T11:35:00Z'); r = await res2('n1', false); assert.ok(r.out.success && r.out.cleared && !(DP().blocked || {}).n1 && !(DP().sending || {}).n1);
+    r = await pay('n1'); assert.ok(r.out.success && r.out.paid.platform === 'partner' && px.credits.filter((c) => c.username === 'nacido1').length === 1);
+    // (f) DUPLICATE: el intento dudoso SÍ había entrado y el admin lo liberó por error ⇒ jugaygana.io reconoce la reference y NO acredita otra vez
+    px.credit = ['ambiguous']; px.refs.set('vip-srt-mensual-2027-01-x-d1', 30000); px.credits.push({ username: 'duplicado1', amount: 30000, ref: 'vip-srt-mensual-2027-01-x-d1' });
+    r = await pay('d1'); assert.strictEqual(r.status, 409); at('2027-04-01T12:00:00Z'); r = await res2('d1', false); assert.ok(r.out.cleared);
+    r = await pay('d1'); assert.ok(r.out.success && r.out.paid.duplicate === true && DP().credited.d1.duplicate === true, JSON.stringify(r.out)); assert.strictEqual(px.credits.filter((c) => c.username === 'duplicado1').length, 1, 'duplicate = ya había entrado: UNA sola acreditación');
+    assert.strictEqual(store.txs.filter((t) => t.metadata.sorteoRef === 'vip-srt-mensual-2027-01-x-d1').length, 1); assert.strictEqual(store.txs.find((t) => t.metadata.sorteoRef === 'vip-srt-mensual-2027-01-x-d1').metadata.duplicate, true);
+    // (g) "ya entró" de un premio trabado en jugaygana.io: queda registrado en esa plataforma, sin volver a acreditar
+    px.credit = ['throw']; c0 = px.credits.length; r = await pay('e1'); assert.ok(r.status === 409 && DP().blocked.e1.platform === 'partner', 'excepción = no se sabe; la plataforma es la del intento');
+    r = await res2('e1', true); assert.ok(r.out.success && r.out.paid.platform === 'partner' && r.out.paid.resolved === 'entered' && r.out.paid.rolloverApplied === 5 && px.credits.length === c0, JSON.stringify(r.out));
+    assert.ok(/verificó en jugaygana\.io \(plataforma NUEVA\)/.test(store.notes[store.notes.length - 1]));
+    // (h) UNIFICADO con un bono activo (#222): el monto contable es el del PREMIO, nunca `mergedTotal`
+    px.credit = ['merge']; r = await pay('q1'); assert.ok(r.out.success && r.out.paid.amount === 30000, JSON.stringify(r.out));
+    tx = store.txs.find((t) => t.metadata.sorteoRef === 'vip-srt-mensual-2027-01-x-q1'); assert.ok(tx.amount === 30000 && tx.metadata.mergedBonus === 4000 && tx.metadata.creditedAs === 'bonus', JSON.stringify(tx.metadata)); assert.ok(DP().credited.q1.mergedTotal === 34000 && DP().credited.q1.amount === 30000);
+    assert.ok(/Se sumó al bono que ya tenías/.test(store.msgs[store.msgs.length - 1].content));
+    // (i) marca APARTE "la plataforma confirmó": acreditado, y la base no deja anotar NI `credited` NI el bloqueo ⇒ "No entró" queda prohibido igual
+    { users.push({ id: 'k1', username: 'marca1', role: 'user', platform: 'partner', fcmTokens: [] }); DP().winners.push({ userId: 'k1', username: 'marca1', amount: 30000 });
+      const ru = Config.collection.updateOne; Config.collection.updateOne = async (f, u, o) => { if (u.$set && Object.keys(u.$set).some((k) => k.includes('.credited.k1') || k.includes('.blocked.k1'))) throw new Error('base caída'); return ru(f, u, o); };
+      r = await pay('k1'); Config.collection.updateOne = ru; assert.ok(r.status === 502 && r.out.credited === true && /SE ACREDITÓ en jugaygana\.io/.test(r.out.error), JSON.stringify(r.out));
+      assert.ok(DP().sending.k1 && !(DP().blocked || {}).k1 && !(DP().credited || {}).k1, 'quedó sólo el intento a medias'); assert.ok(store.config['srtentered_vip-srt-mensual-2027-01-x-k1'] && store.config['srtentered_vip-srt-mensual-2027-01-x-k1'].entered === true, 'marca aparte guardada');
+      at('2027-04-01T13:00:00Z'); // 1 h después (ya pasó la espera de 20 min)
+      r = await res2('k1', false); assert.ok(r.status === 400 && r.out.code === 'PRIZE_ENTERED' && DP().sending.k1, '"No entró" consulta la marca: no libera');
+      c0 = px.creditCalls; r = await pay('k1'); assert.ok(r.status === 409 && px.creditCalls === c0 && DP().blocked.k1.entered === true && DP().blocked.k1.platform === 'partner', 'el intento a medias con marca queda bloqueado como ENTRÓ: ' + JSON.stringify(r.out));
+      r = await res2('k1', true); assert.ok(r.out.success && r.out.paid.platform === 'partner' && px.credits.filter((c) => c.username === 'marca1').length === 1);
+      // OTRA instancia (sin la marca en memoria): intento a medias + marca sólo en la base
+      users.push({ id: 'k2', username: 'marca2', role: 'user', platform: 'partner', fcmTokens: [] }); DP().winners.push({ userId: 'k2', username: 'marca2', amount: 30000 });
+      DP().sending.k2 = { at: new RealDate('2027-04-01T11:30:00Z').toISOString(), by: 'otro', ref: 'vip-srt-mensual-2027-01-x-k2', amount: 30000, platform: 'partner', rollAsk: 5 };
+      store.config['srtentered_vip-srt-mensual-2027-01-x-k2'] = { entered: true, at: DP().sending.k2.at, ref: 'vip-srt-mensual-2027-01-x-k2', amount: 30000, platform: 'partner', rollAsk: 5 };
+      cfgReadFails = true; r = await res2('k2', false); cfgReadFails = false; assert.ok(r.status >= 500 && DP().sending.k2, 'si no se puede leer la base, no se resuelve nada');
+      r = await res2('k2', false); assert.ok(r.status === 400 && r.out.code === 'PRIZE_ENTERED' && DP().sending.k2, 'marca en la base: "No entró" no libera');
+      c0 = px.creditCalls; r = await pay('k2'); assert.ok(r.status === 409 && px.creditCalls === c0 && DP().blocked.k2.entered === true, 'pagar tampoco manda nada');
+      r = await res2('k2', true); assert.ok(r.out.success && r.out.paid.platform === 'partner' && r.out.paid.rolloverApplied === 5 && px.creditCalls === c0); }
+    // (j) Bases del cliente: rollover real del mudado / condicional del que se va a mudar / nada para el de la vieja sin mudanza
+    const termsOf = async (userId) => { ctx._sorteoPubCacheClear && ctx._sorteoPubCacheClear(); const x = await call('GET /api/sorteos', { user: { userId, username: users.find((u) => u.id === userId).username, role: 'user' } }); return x.out.sorteos.map((so) => (so.terms || []).map((t) => t.d).join(' ')).join(' '); };
+    assert.ok(/ROLLOVER x5/.test(await termsOf('m1')), 'Bases de un mudado: rollover real');
+    px.wouldMigrate = false; let tv = await termsOf('v9'); assert.ok(!/rollover/i.test(tv) && /se acreditan directamente en tu saldo/.test(tv), 'Bases de uno de la vieja (sin mudanza): como siempre');
+    px.wouldMigrate = true; tv = await termsOf('v9'); assert.ok(/si al momento de cobrarlo tu cuenta ya pasó a la plataforma nueva entran como regalo con ROLLOVER x5/.test(tv), 'por mudarse: en condicional'); px.wouldMigrate = false;
+    px.flow = 0; assert.ok(!/rollover/i.test(await termsOf('m1')), 'sin rollover de premios (de fábrica): nadie ve la palabra');
+    console.log('✔ #129b premios con MUDADOS: fachada + reference fija + flujo `sorteo` · la vieja igual que siempre · migrating no bloquea · rechazo explícito limpio · ambiguo bloquea (espera de 20 min) · duplicate = ya entró · "ya entró" · unificado (monto del premio) · marca aparte "entró" · Bases por cliente');
+    flags.sorteos = false; }
   console.log('SERVER OK');
 })().catch((e) => { console.error('❌', e.stack || e.message); process.exit(1); });

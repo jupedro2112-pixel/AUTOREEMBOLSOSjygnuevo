@@ -34,6 +34,29 @@ referidos y campañas/publicistas. UX en PWA con notificaciones push (FCM).
 para multi-instancia en AWS EB) · Firebase Admin (FCM) · AWS SNS (SMS OTP).
 Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedro2112-pixel.
 
+> **MUDANZA a jugaygana.io (#129, 2026-12-05) — IMPLEMENTADA usuario por usuario, APAGADA por defecto.** Las dos plataformas
+> conviven: `User.platform` (`'jugaygana'` | `'partner'`) dice cuál usa cada usuario y **`src/services/platform.js` (`plat` en
+> server.js)** rutea. La mudanza de un usuario (retiro total en la vieja → carga en jugaygana.io, tope $200.000) se dispara al abrir la
+> app, al tocar el botón del casino o al cargar, y se controla desde el panel **🚚 Mudanza** (solo admin general). Con el modo en
+> "Apagada" nada cambia. Detalle en `docs/ARCHITECTURE.md` §14 y WORKLOG #129; la API en `docs/1girox/`. Al terminar la mudanza se
+> **cierra la cuenta vieja** con una clave al azar que no se guarda: nada que necesite la clave del JUGADOR en la vieja puede asumir
+> que un usuario `partner` la tiene. Las API keys NO van en ningún archivo del repo: se cargan desde el panel.
+> **#129b:** bono general, sorteos, bono de historias y % de la ruleta ya funcionan con las dos plataformas (por la fachada). Un jugador
+> NACIDO en jugaygana.io no tiene `jugayganaUserId`: nada nuevo puede exigir ese id a un usuario `partner` (usar `_isPartnerUser`).
+> **#129c (auditorías):** con "usuarios nuevos en jugaygana.io" prendido, `/api/auth/register` y `/api/auth/register-quick` crean allá
+> y **nunca vinculan** (nombre tomado → 400 `USERNAME_TAKEN`, sin cuenta local); el ítem 🚚 Mudanza lleva un **contador de atención**
+> (`attention` de `GET /api/admin/platform/status`) porque acá no hay Telegram. **Pendientes de decisión del owner (NO tocar sin que lo
+> pida):** (a) el registro público vincula una cuenta EXISTENTE de la JUGAYGANA vieja sin probar identidad y el login importa cuentas
+> de la vieja (el gemelo lo cerró; con la mudanza quien tome una cuenta así se lleva el saldo trasladado); (b) en la vieja
+> `depositToUser` / `withdrawFromUser` / `creditUserBalance` histórico no verifican por saldo ni devuelven `ambiguous`. Detalle en
+> `docs/ARCHITECTURE.md` §14.8–§14.9 y WORKLOG #129c.
+> **#129d:** carrera del motor corregida (escrituras condicionales + sanación, §14.10), fueguito con reference estable y auditoría 3.
+> **#129e:** auditoría 4 — invariante completo del motor (candados sin dueño, retiro que aterriza tarde) y salida a mano de los
+> premios de fueguito frenados (§14.10).
+> **#129f:** la memoria de retiro se mantiene al día con la plata que la app mueve en la vieja, reintento sin backoff largo, marca
+> "saldo menor al esperado" (🔎 Mudanzas para mirar) y reembolsos que no liberan la reserva ante una excepción con envío posible (§14.10).
+> Siguen pendientes de decisión del owner: lo de (a), más B3 / B4 / `verifyPending` sin pantalla (WORKLOG #129d).
+
 ## Estructura
 
 - `server.js` (~15.7k líneas) — entry point. ~180 rutas, authMiddleware inline (~L2477),
@@ -49,6 +72,9 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
 - `src/services/jugayganaService.js` — cliente refactorizado (lo usa referidos).
 - `src/services/jugayganaPublisherSessions.js` — pool de sesiones por publicista.
 - `src/services/finproService.js` — cliente de Finpro, el SEGUNDO banco con API (#123; hgcash es el primero). Detalle en `docs/ARCHITECTURE.md` §11.
+- `src/services/platform.js` — fachada de plataforma + motor de mudanza (#129). `src/services/giroxService.js` — cliente de la
+  Partner API (jugaygana.io). `src/models/PlatformMigration.js` — libro de la mudanza. `docs/1girox/` — documentación y código de
+  referencia de la Partner API (no lo importa nadie).
 - `src/models/` — schemas Mongoose canónicos (fuente de verdad).
 - `src/services/` — lógica (referidos, notificaciones, otp, metaCapi, fbAds, hgcash,
   comprobantes IA, analítica publicistas…).
@@ -92,7 +118,62 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   manda SIEMPRE como **epoch en segundos** (`referralRevenueService` lo fuerza). Nunca
   fecha en texto ni `new Date(y, m, d)` (hora del server = UTC → ventana corrida 3 h).
   Rangos: helpers `get*RangeArgentinaEpoch` de `jugaygana.js`.
-- **Plata automática nueva → `jugaygana.creditUserBalanceVerified`** (verifica por
+- **Plata SIEMPRE por `plat.*` (#129):** `plat.depositToUser / withdrawFromUser / creditUserBalance / creditUserBalanceVerified /
+  makeBonus / getUserBalance(WithRetry) / getUserNetwinForDateRange` (misma firma que los clientes viejos + `opts` al final). No llamar
+  a `jugaygana.depositToUser` ni a `girox.*` directo desde un flujo: se le manda plata a la plataforma equivocada. Si el flujo tiene un
+  id natural, pasar `opts.reference` estable (`vip-<flujo>-<id>`); devolución o comisión → `ignoreGlobalRollover:true`. Un resultado
+  `code:'migrating'` = la cuenta se está mudando: no se movió nada, tratarlo como fallo común. Para validar un retiro usar
+  `plat.withdrawable(saldo)`, no `saldo.balance`; si el saldo viene con `migrating:true` es "reintentá en un minuto", nunca "saldo
+  insuficiente". El candado `User.platformMigrating` solo se suelta donde no hay plata en tránsito. `jugaygana.withdrawFromUser`
+  verifica por saldo SOLO con `opts.verifyByBalance` (lo usa el motor de mudanza): no quitarlo del motor.
+  Test: `node scripts/test-platform-migration.js`.
+- **Motor de mudanza = escrituras CONDICIONALES (#129d, carrera con plata retirada y no cargada):** el candado del usuario solo se
+  suelta, y el libro solo pasa a `failed` / `held`, desde un estado donde NO hay plata en tránsito, y con una escritura condicional
+  sobre el estado que se leyó. Todo código nuevo del motor usa `_migIf` / `_safeCond` / `_unlockUser(userId, lockAt)`; nunca un
+  `updateOne({ userId }, { status… })` a secas ni un `running` sin `lockedAt`. Un `failed` / `held` con fase `withdrawn` / `depositing`
+  es plata en tránsito: lo toma la sanación (`_healInTransit`), no se "limpia" a mano. Detalle en `docs/ARCHITECTURE.md` §14.10.
+  Test: sección "17b" de `node scripts/test-platform-migration.js`.
+- **Motor de mudanza — invariante completo (#129e, auditoría 4):** (1) el candado se suelta SIEMPRE con ficha (`_unlockUser(id, lockAt)`
+  del que lo tomó, o `_readLock` antes de escribir + `_unlockUserAs` después; sin ficha no suelta nada); (2) tras una escritura
+  condicional que NO matcheó nunca `_lockUser` a secas: `_lockIfTransit` (relee), y nunca candado a un `partner`; (3) todo candado
+  tiene un dueño que el tick levanta (un estado nuevo con candado se suma a un paso del tick; el paso e levanta los sin dueño de más
+  de 10 min); (4) toda cancelación con retiro dudoso/rechazado deja `wdFailBalance` / `wdFailAmount`, que solo se borran al pasar a
+  `withdrawing`. No acortar `REVIEW_INTACT_GAP_MS` (dos lecturas intactas antes de cancelar sola). Test: sección "19".
+- **Memoria de retiro al día (#129f):** toda operación de plata NUEVA de la fachada hacia la JUGAYGANA vieja llama a
+  `_memAdjust(route, ±monto, resultado)` después del envío (si no, una carga puede tapar un retiro de mudanza que aterriza tarde).
+  Con memoria pendiente la mudanza reintenta con la espera corta `_wdFailWaitMs` (no volver a aplicarle el backoff largo). La marca
+  `wdGap*` ("saldo menor al esperado") solo la cierra una persona (`ackWdGap`). Los reclamos de reembolso liberan la reserva ante una
+  excepción SOLO si es `platformNotSent`. Detalle en `docs/ARCHITECTURE.md` §14.10. Test: secciones "21" y "22".
+- **Fueguito frenado (#129e):** un premio en `FireStreak.cashRewardHolds` solo sale por el reintento con la MISMA reference
+  (jugaygana.io) o por `POST /api/admin/fire/holds/resolve` (solo admin general). No agregar otro camino que lo devuelva a pendiente
+  ni acortar los 20 min de "no entró" en la vieja. Una excepción de `plat.*` sin `platformNotSent` = envío posible (frenar + alertar).
+  El bloque de `server.js` va entre `// #129d FUEGUITO — premio FRENADO` y `// ===== fin #129e FUEGUITO frenados =====` (el test lo
+  recorta por esos comentarios: no renombrarlos). Test: sección "20" de `node scripts/test-platform-migration.js`.
+- **Fueguito con reference estable (#129d):** el premio en plata viaja con `vip-fire-<FireStreak.pendingCashRewardId>` (id guardado
+  ANTES de llamar a la plataforma). `ambiguous` ⇒ `cashRewardHolds` + `_alertMoneyAmbiguous`, nunca de vuelta a "pendiente"; el
+  reintento usa la MISMA reference. Un premio en plata nuevo sigue ese patrón. El bono manual (`/api/admin/bonus`) quedó como estaba.
+- **Altas en jugaygana.io nunca vinculan (#129c):** toda ruta que cree usuarios para clientes con `_newUsersOnPartner()` prendido usa
+  la rama `_regOnPartner` de `/api/auth/register` (hoy también `/api/auth/register-quick`) y rechaza con 400 si
+  `girox.createPlatformUser` no tuvo éxito (`USERNAME_TAKEN` si ya existe): jamás crear la cuenta local "vinculada" a un nombre que
+  ya existe allá (es de otra persona). En el pago de un retiro, para un mudado la respuesta OK de jugaygana.io ya confirma el
+  descuento (`_deductChipsAtConfirm`); no volver a exigirle la baja de saldo.
+- **Avisos de la mudanza (#129c):** el motor avisa por socket SOLO a la sala `admins_general` (`kind:'mudanza'`) y lo que persiste
+  es el contador del ítem 🚚 Mudanza (`plat.migrationAttention`, `GET /api/admin/platform/status[?only=attention]`). Un estado nuevo
+  de la mudanza que necesite a una persona se suma a `migrationAttention` (con consulta por índice) y a `_mudAttentionPaint`.
+- **Rollover por tipo de regalo (#129, #205 de la fuente):** todo regalo/bono nuevo pasa `opts.rolloverFlow` (`refund`/`fire`/
+  `roulette`/`bonoAuto`/`bonoManual`/`sorteo`, o uno nuevo sumado a `GIFT_ROLLOVER_FLOWS` en server.js) a
+  `plat.creditUserBalance(Verified)/makeBonus`; el owner lo prende/apaga en COMANDOS. Sin flujo cae al rollover global.
+- **Regalo a un jugador con bono activo = UNIFICAR (#129, #222 de la fuente; solo jugaygana.io):** con rollover > 0,
+  `girox.creditGift` otorga un bono por `bonus_locked + regalo` (`result.mergedOld` / `mergedTotal`); modo en
+  `Config['bonusRolloverGlobal'].fallback` (`merge` | `deposit` | `bonus0`). **Nunca usar `mergedTotal` como monto del regalo** en la
+  contabilidad local. Todo regalo nuevo guarda `..._giftMeta(result)` (o `_giftMetaFields` dentro de su `metadata`) y manda
+  `opts.description` empezando por el TIPO en mayúsculas (`REEMBOLSO…`, `REGALO — …`, `BONO…`, `COMISIÓN…`, `DEVOLUCIÓN…`). Quien
+  escriba `bonusRolloverGlobal` conserva `fallback`. Test: `node scripts/test-gift-fallback.js`.
+- **Corte fijo 1-ene-2027 (#129, #204 de la fuente):** desde esa fecha un usuario mudado NO suma lo jugado en la JUGAYGANA vieja
+  (reembolsos / referidos): `OLD_NETWIN_CUTOFF_MS` en `platform.js`, hardcodeado a pedido del owner ("irremovible"). No convertirlo
+  en config ni moverlo sin que lo pida.
+- **Plata automática nueva → `plat.creditUserBalanceVerified`** (#129; para un usuario de la vieja es
+  `jugaygana.creditUserBalanceVerified`: verifica por
   saldo, nunca reenvía a ciegas). Si devuelve `ambiguous:true`: NO liberar la reserva,
   NO reintentar, llamar a `_alertMoneyAmbiguous`. ⚠️ `creditUserBalance` (el histórico
   que usan reembolsos/ruleta/fueguito/bonus manual) SÍ reenvía ante HTML/timeout.
@@ -115,7 +196,11 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   (va EL MAYOR contra el bonus del cajero o el primer bono de la cascada; tope de saldo con lectura de 3 s) y se acredita DESPUÉS con
   `_applyGeneralBonusOnDeposit` (crédito verificado aparte; ambiguo = alerta). Si gana, la cascada (bono app / ruleta / historia / lote)
   NO corre ni se consume. Un bono automático NUEVO en la carga tiene que sumarse a `_peekAutoBonusCompetitor` (mismo orden que la
-  cascada) y respetar `_gbWin` / `_hgGbWin`. Sin rollover (JUGAYGANA no tiene). Test: `node scripts/test-general-bonus.js`.
+  cascada) y respetar `_gbWin` / `_hgGbWin`. **#129b (dos plataformas):** el saldo previo se lee con `plat.getUserBalance` (un saldo con
+  `migrating:true` = "SIN revisar", nunca $0); para un usuario `partner` el plan respeta `bonus.fixed_min` / `fixed_max` de jugaygana.io
+  (`belowMinNote` / `clipNote`) y lleva `rolloverX` = el rollover PROPIO del bono general (`Config['generalDepositBonus'].rolloverX`,
+  null = el del flujo `bonoAuto`; quien escriba esa config lo conserva). En la JUGAYGANA vieja no hay rollover. La Transaction guarda
+  `giftMeta: _giftMetaFields(res)` y el monto contable es SIEMPRE el pedido. Test: `node scripts/test-general-bonus.js`.
 - **Sorteos (#128, réplica #271–#271d de BUFFALOGIROX adaptada a JUGAYGANA):** interruptor `featureFlags.sorteos` (APAGADO de fábrica) +
   `Config['sorteos'].enabled` (también apagado). Todo el server vive en UN bloque (`// ===== #271 SORTEOS` … `// ===== fin #271 SORTEOS =====`,
   marcas de la fuente: el test lo corta por ahí): ruta/cron nuevo de sorteos va adentro y respeta `_sorteoGate` / `_sorteosOn()`. Los puntos
@@ -127,7 +212,9 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   se guardan sólo con `username`: el agregado ya suma por id y por nombre). La huella automática del 1° premio espera las lecturas finales
   de los ANOTADOS, como mucho 24 h (`FINAL_WAIT_H`); si se tocan esos tiempos, mantener `revealAt` ≥ huella + 12 h y las Bases al día. El registro
   `Config['sorteodraws']` se escribe POR CAMPO y condicional, nunca el objeto entero. **Premios en plata SOLO por
-  `POST /api/admin/sorteos/:key/pay`** (`jugaygana.creditUserBalanceVerified`; acá no hay reference idempotente ni rollover): pago en pasos
+  `POST /api/admin/sorteos/:key/pay`** (por la fachada: `plat.creditUserBalanceVerified` con reference fija `vip-srt-…`,
+  `rolloverFlow:'sorteo'`, `description` `REGALO — Premio del sorteo — …` y `noRetryAfterAmbiguous`; la reference solo deduplica en
+  jugaygana.io, en la JUGAYGANA vieja NO): pago en pasos
   `sending` (antes de mandar) → `credited` → Transaction `srt-<ref>` → `paid`. Un resultado ambiguo / excepción / intento a medias / error que no sea un rechazo explícito
   (`SORTEO_CLEAN_REJECTS` y sin `hadAmbiguousAttempt`) deja el
   premio `blocked` (+ `payErr` VERIFICAR + `_alertMoneyAmbiguous`) y SOLO el admin general lo destraba con `…/pay-resolve` ("ya entró" /
@@ -135,6 +222,14 @@ Deploy: AWS Elastic Beanstalk. Dominio público: vipcargas.com. Git user: jupedr
   "no entró" antes de 20 min del envío (`SORTEO_SENDING_FRESH_MS`) ni nunca con `blocked.entered`, no quitar el latido del lock del pago.
   Un id de JUGAYGANA faltante se busca con `jugaygana.lookupUserOrError` (no `resolveJugayganaUserId`: confunde "falló" con "no existe"). Detalle en
   `docs/ARCHITECTURE.md` §13. Tests: `node scripts/test-sorteos-{rules,server,front}.js`.
+  **#129b (dos plataformas):** lo apostado de un jugador `partner` = jugaygana.io (por lote, `plat.getPartnerPlayStats`, `_sorteoPartnerStats`)
+  + el tramo de la vieja anterior a su mudanza (misma cola y lector estricto de siempre; `plat.readsOldPlay` decide si se lee; desde el
+  corte fijo 1-ene-2027 no). Queda en `SorteoScore.stat` (`oldWag` / `newWag`: **nunca bajan**; una lectura menor es una lectura fallida)
+  y un jugador `platformMigrating` no se lee en esa pasada. En el pago: `code:'migrating'` o `User.platformMigrating` = no se mandó nada
+  (502, sin frenar ni alertar); `duplicate` = ya había entrado (se anota, no es pago doble); un premio frenado guarda la plataforma del
+  INTENTO (`blocked.platform`) y el panel avisa dónde verificar (`holdUsers`). Marca aparte `_sorteoEnteredGet(ref)`
+  (`Config['srtentered_<ref>']` + memoria) cuando la plataforma confirmó y el acta no dejó anotar: **todo camino nuevo que libere o
+  reintente un premio la consulta primero**. Test: `node scripts/test-sorteos-platform.js` (además de los tres de siempre).
 - **Multi-instancia (AWS EB):** los crons son `setInterval` en CADA instancia; su
   idempotencia depende de índices únicos (EncuestaFire.slotKey, InactividadFire.fireKey,
   HgcashCharge.chargeKey, DailyRouletteSpin userId+dateKey). No quitar esos índices.

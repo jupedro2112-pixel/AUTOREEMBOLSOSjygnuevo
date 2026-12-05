@@ -516,6 +516,21 @@ const userSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  // #129 (réplica #197 de AUTOREEMBOLSOSjygactivo) MUDANZA a jugaygana.io (Partner API). `platform` dice contra qué plataforma opera
+  // ESTE usuario: 'jugaygana' (la de siempre, default) o 'partner' (jugaygana.io). Lo cambia
+  // únicamente el motor de mudanza (src/services/platform.js) o el alta cuando la mudanza
+  // está en modo "todos". Los campos jugaygana* NO se tocan (sirven para el netwin viejo).
+  platform: { type: String, enum: ['jugaygana', 'partner'], default: 'jugaygana', index: true },
+  platformMigratedAt: { type: Date, default: null },
+  // Candado de la mudanza en curso: mientras esté en true, las operaciones de plata del
+  // usuario se rechazan con code 'migrating' (nada se envía a ninguna plataforma).
+  platformMigrating: { type: Boolean, default: false },
+  platformMigratingAt: { type: Date, default: null },
+  // La contraseña real ya se replicó en jugaygana.io (se hace una vez, en un login).
+  partnerPasswordSynced: { type: Boolean, default: false },
+  // Equipo de jugaygana.io bajo el que existe el jugador ('default' = key general). Se fija al
+  // crearlo/encontrarlo allá: de ahí en más TODA operación firma con la key de ese equipo.
+  partnerTeam: { type: String, default: null, index: true },
   // Auditoría liviana de cambios de etiquetas: quién agregó/quitó qué y cuándo.
   tagHistory: [{
     tag: { type: String },
@@ -543,6 +558,10 @@ userSchema.index({ 'fcmTokens.token': 1 });
 // Audiencias de recuperación/inactividad y cron de reglas (cada 5 min):
 // countDocuments/find por role + rango de lastLogin.
 userSchema.index({ role: 1, lastLogin: 1 });
+// #129e (mudanza, paso e del tick): candados de mudanza SIN DUEÑO. Índice PARCIAL: solo entran los usuarios con el candado
+// puesto (normalmente ninguno o un puñado), así que no pesa nada y la consulta del tick
+// (`{ platformMigrating: true, platformMigratingAt: { $lt } }` ordenada por fecha) no recorre la colección.
+userSchema.index({ platformMigratingAt: 1 }, { partialFilterExpression: { platformMigrating: true } });
 
 // Virtual para verificar si es admin
 userSchema.virtual('isAdmin').get(function() {

@@ -85,6 +85,7 @@ const bankMovementSchema = new mongoose.Schema({
   outKind: { type: String, default: null },              // salientes: payout | unknown | sweep (solo etiqueta: acá no hay bajadas)
   payoutId: { type: String, default: null },             // PendingPayout.id del retiro que originó la salida
 
+  migWaitNoted: { type: Boolean, default: false }, // #129 (réplica #201): ya se avisó al agente que la carga espera la mudanza del cliente
   createdAt: { type: Date, default: Date.now, index: true }
 }, {
   timestamps: true

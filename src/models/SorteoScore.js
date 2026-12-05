@@ -28,6 +28,10 @@ const schema = new mongoose.Schema({
   statFails: { type: Number, default: 0 },
   noJg: { type: Boolean, default: false },
   segMax: { type: mongoose.Schema.Types.Mixed, default: null },
+  // #129b (mudanza): sólo para un jugador MUDADO a jugaygana.io — { plat:'partner', oldWag, oldFinal, oldTryAt, oldFails, newWag, bonusApi }.
+  //   oldWag = lo apostado en la JUGAYGANA vieja dentro del período (nunca baja) · oldFinal = ya no hay nada que leer en la vieja ·
+  //   newWag = lo apostado en jugaygana.io · bonusApi = bonos otorgados que informa jugaygana.io. Quien nunca se mudó no lo tiene.
+  stat: { type: mongoose.Schema.Types.Mixed, default: null },
   tickets: { type: Number, default: 0 },          // #981: tickets emitidos (total) y por origen
   ticketsPlay: { type: Number, default: 0 },
   ticketsDays: { type: Number, default: 0 },

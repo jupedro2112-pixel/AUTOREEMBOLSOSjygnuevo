@@ -434,6 +434,12 @@ function validatePassword(password) {
 const jugaygana = require('./jugaygana');
 const jugayganaMovements = require('./jugaygana-movements');
 const jugayganaService = require('./src/services/jugayganaService');
+// #129 MUDANZA a jugaygana.io (réplica #197 de AUTOREEMBOLSOSjygactivo): `plat` es la fachada que manda cada operación a la
+// plataforma de ESE usuario (User.platform). Para quien sigue en JUGAYGANA llama a los clientes de siempre con los mismos
+// argumentos. `girox` = cliente de la Partner API (jugaygana.io).
+const plat = require('./src/services/platform');
+const girox = require('./src/services/giroxService');
+const bonusRollover = require('./src/utils/bonusRollover');
 // Pool de sesiones JUGAYGANA por publicista — se usa cuando un publisher_admin
 // crea un usuario y la campaña tiene credenciales propias configuradas.
 const jugayganaPublisherSessions = require('./src/services/jugayganaPublisherSessions');
@@ -1422,8 +1428,20 @@ async function _emitAdminOnlyChatNote(userId, username, content) {
 // NUNCA se reintenta solo: puede haber entrado o no → nota interna en el chat del
 // cliente + aviso en vivo a los admins conectados (socket 'security_alert') + log ERROR.
 // (En el repo hermano además avisa por Telegram; acá no existe ese servicio.)
-async function _alertMoneyAmbiguous(ctx, userId, username, amount, err) {
-  const msg = `🛑 VERIFICAR EN JUGAYGANA — ${ctx}: $${Number(amount).toLocaleString('es-AR')} a ${username}. JUGAYGANA no confirmó la operación y no se pudo verificar por saldo (${jugaygana.errToString(err || 'sin detalle')}). NO se reintentó automáticamente: puede haber entrado o no. Revisá el historial del usuario en JUGAYGANA antes de repetir la operación.`;
+// #129c: nombra la plataforma donde hay que mirar. `platform` (6º parámetro, opcional) = la del INTENTO si el
+// llamador la sabe; si no, se resuelve acá: el error de la fachada para un mudado empieza con "jugaygana.io no
+// confirmó", y si no, se mira `User.platform`. Para un usuario de la JUGAYGANA vieja el texto es el de siempre.
+async function _alertMoneyAmbiguous(ctx, userId, username, amount, err, platform) {
+  let pf = (platform === 'partner' || platform === 'jugaygana') ? platform : null;
+  if (!pf && /^jugaygana\.io no confirm/.test(String(jugaygana.errToString(err || '')))) pf = 'partner';
+  if (!pf) {
+    try {
+      const u = userId ? await User.findOne({ id: userId }).select('platform').lean() : null;
+      if (u && u.platform === 'partner') pf = 'partner';
+    } catch (_) {}
+  }
+  const P = pf === 'partner' ? 'jugaygana.io (plataforma NUEVA)' : 'JUGAYGANA';
+  const msg = `🛑 VERIFICAR EN ${P} — ${ctx}: $${Number(amount).toLocaleString('es-AR')} a ${username}. ${P} no confirmó la operación y no se pudo verificar por saldo (${jugaygana.errToString(err || 'sin detalle')}). NO se reintentó automáticamente: puede haber entrado o no. Revisá el historial del usuario en ${P} antes de repetir la operación.`;
   logger.error(`[money-ambiguous] ${ctx} user=${username} amount=${amount}: ${jugaygana.errToString(err || '')}`);
   try { if (userId) await _emitAdminOnlyChatNote(userId, username, msg); } catch (_) {}
   try { io.to('admins').emit('security_alert', { username, message: msg, at: new Date() }); } catch (_) {}
@@ -1627,6 +1645,9 @@ function getPublicBaseUrl() { return PUBLIC_BASE_URL; }
 // Este repo no tiene alertas por Telegram: stub inerte para que el código de bancos portado
 // (que avisa por Telegram si está configurado) no cambie. Nunca envía nada.
 const telegramAlert = { isEnabled: () => false, send: async () => false, esc: (s) => String(s == null ? '' : s) };
+function _projectLabel() {
+  try { return new URL(String(process.env.PUBLIC_BASE_URL || '')).hostname.replace(/^www\./, ''); } catch (_) { return 'proyecto'; }
+}
 
 // Igualdad de montos en centavos (evita errores de coma flotante).
 function _amountsEqual(a, b) {
@@ -1746,6 +1767,36 @@ function _comprobanteMatchesMovement(comprobante, movement, cfg) {
 // para que un nuevo comprobante pueda reintentar. Pasado el tope, lo deja en 'error'
 // (carga manual). El comprobante vuelve a 'pending' para no quedar consumido.
 const HGCASH_MAX_CHARGE_ATTEMPTS = 3;
+// #129 (réplica #201 de AUTOREEMBOLSOSjygactivo): si la carga falló porque la cuenta del cliente SE ESTÁ MUDANDO (code 'migrating':
+// no se movió nada), no se gasta un intento: se reintenta cada 60 s hasta 3 h desde que llegó la transferencia (la mudanza
+// puede quedar esperando fichas del equipo). Después de eso, flujo común.
+// (Adaptación: acá no existe la bandeja del banco / `assign`; el reintento es siempre movimiento + comprobante.)
+const HGCASH_MIGRATING_RETRY_MS = 60 * 1000;
+const HGCASH_MIGRATING_MAX_AGE_MS = 3 * 60 * 60 * 1000;
+async function hgcashHandleMigratingWait(movement, comprobante, user, retryArgs) {
+  const born = new Date(movement.createdAt || movement.receivedAt || Date.now()).getTime();
+  if (Date.now() - born > HGCASH_MIGRATING_MAX_AGE_MS) return false; // demasiado tiempo: que siga el flujo común
+  await BankMovement.updateOne({ movementId: movement.movementId }, { $set: { matchStatus: 'pending', chargeError: 'La cuenta del cliente se está mudando a jugaygana.io: la carga entra sola apenas termine (si pasan unos minutos y sigue acá, cargala a mano).' } });
+  if (comprobante && comprobante.id) await Comprobante.updateOne({ id: comprobante.id }, { $set: { bankMatchStatus: 'pending' } });
+  _emitHgcashUpdate('esperando_mudanza', movement.movementId);
+  // Reintento DIRECTO de la misma carga (mismo movimiento + mismo comprobante): no depende de la
+  // ventana corta de matcheo. Claims atómicos → si otro proceso o un agente la tomó antes, no hace nada.
+  setTimeout(async () => {
+    try {
+      const fresh = await BankMovement.findOne({ movementId: movement.movementId }).lean();
+      if (!fresh || fresh.matchStatus !== 'pending') return;
+      const comp = (comprobante && comprobante.id) ? await Comprobante.findOne({ id: comprobante.id }).lean() : null;
+      if (comprobante && comprobante.id && !comp) return;
+      if (!comp) return hgcashMatchFromMovement(fresh);
+      await hgcashAutoCarga({ movement: fresh, comprobante: comp, mode: retryArgs && retryArgs.mode });
+    } catch (e) { logger.warn(`[hgcash] reintento tras mudanza mov=${movement.movementId}: ${e.message}`); }
+  }, HGCASH_MIGRATING_RETRY_MS).unref();
+  if (user && !movement.migWaitNoted) {
+    await _emitAdminOnlyChatNote(user.id, user.username, '🚚 Entró una transferencia mientras la cuenta de este cliente se muda a jugaygana.io. NO cargar a mano: la carga entra sola apenas termine la mudanza (se reintenta cada minuto).').catch(() => {});
+    await BankMovement.updateOne({ movementId: movement.movementId }, { $set: { migWaitNoted: true } }).catch(() => {});
+  }
+  return true;
+}
 async function hgcashHandleChargeFailure(movement, comprobante, errMsg, dataDesc, user) {
   let attempts = (movement.chargeAttempts || 0) + 1;
   try {
@@ -2310,9 +2361,24 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
   // Modo auto: cargar de verdad en JUGAYGANA.
   let charged = false; // true una vez que la acreditación se confirmó (evita reintentos que dupliquen)
   try {
-    const result = await jugaygana.depositToUser(user.username, Number(amount), `Carga automática (${_bk})`, user.jugayganaUserId || null);
+    const result = await plat.depositToUser(user.username, Number(amount), `Carga automática (${_bk})`, user.jugayganaUserId || null, { reference: `vip-hg-${chargeKey || movement.movementId}` }); // #129 (#197): misma transferencia = misma reference
+    if (!result.success && result.ambiguous) {
+      // #129 (#151 del gemelo) AMBIGUO: NO liberar el candado ni reintentar (podría duplicar la carga).
+      // Movimiento y comprobante quedan en needs_review para que un agente verifique. (En la JUGAYGANA vieja de este repo
+      // `depositToUser` no devuelve `ambiguous`: esta rama es de los usuarios ya mudados a jugaygana.io.)
+      await BankMovement.updateOne({ movementId: movement.movementId },
+        { $set: { matchStatus: 'needs_review', matchedUserId: user.id, matchedUsername: user.username, matchedComprobanteId: comprobante.id, chargeError: 'AMBIGUO: verificar en la plataforma si la carga entró' } });
+      await Comprobante.updateOne({ id: comprobante.id }, { $set: { bankMatchStatus: 'needs_review', matchedMovementId: movement.movementId } });
+      await _alertMoneyAmbiguous(`Carga automática ${_bk}`, user.id, user.username, amount, result.error);
+      _emitHgcashUpdate('ambiguo', movement.movementId);
+      return;
+    }
     if (!result.success) {
       if (chargeLocked) { try { await HgcashCharge.deleteOne({ chargeKey }); } catch (_) {} }
+      // #129 (#201): cuenta mudándose → no se movió nada; esperar a la mudanza sin gastar intentos.
+      if (result.code === 'migrating' && await hgcashHandleMigratingWait(movClaim || movement, comprobante, user, { mode })) {
+        return;
+      }
       await hgcashHandleChargeFailure(movClaim || movement, comprobante, result.error || 'fallo deposit', dataDesc, user);
       return;
     }
@@ -2325,6 +2391,10 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
 
     try { await recordUserActivity(user.id, 'deposit', Number(amount)); } catch (_) {}
     const _hgDepositTxId = uuidv4();
+    // #129d (B2): la reference de los bonos automáticos de ESTA carga (general / ruleta / historia) sale de la llave de la
+    // transferencia (como ya hacían la carga `vip-hg-…` y el lote `vip-hglote-…`), no del id al azar de esta corrida: si la misma
+    // transferencia se procesara de nuevo, jugaygana.io devuelve "duplicate" en vez de acreditar el bono otra vez.
+    const _hgRefBase = chargeKey || movement.movementId || null;
     await Transaction.create({
       id: _hgDepositTxId, type: 'deposit', amount: Number(amount),
       username: user.username, userId: user.id,
@@ -2348,16 +2418,19 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
     // #127 BONO GENERAL (ganó en _generalBonusPlan): reemplaza a TODA la cascada de abajo (bono app, ruleta, historia, lote), que no
     // se reserva ni se consume. Fallo limpio o ambiguo ⇒ blockOthers: no se cae a otro bono (ambiguo = alerta 🛑, sin reintento).
     if (_hgGbWin) {
-      const _gH = await _applyGeneralBonusOnDeposit({ user, amount: Number(amount), plan: _hgGb, origin: 'hgcash', movementId: movement.movementId, depositTxId: _hgDepositTxId });
+      const _gH = await _applyGeneralBonusOnDeposit({ user, amount: Number(amount), plan: _hgGb, origin: 'hgcash', movementId: movement.movementId, depositTxId: _hgDepositTxId, refBase: _hgRefBase });
       appBonus = _gH.applied
         ? { applied: true, amount: _gH.amount, pct: _gH.pct, kind: 'general', blockOthers: true }
         : { applied: false, amount: 0, pct: 0, kind: null, blockOthers: true };
       if (_gH.applied) { try { await Transaction.updateOne({ id: _hgDepositTxId }, { $set: { bonus: _gH.amount } }); } catch (_) {} }
+      if (_gH.applied) appBonus.credit = _gH.credit || null; // #129b: para la nota de rollover del mensaje al cliente
       if (_gH.applied && _hgGb.uncheckedNote) _emitAdminOnlyChatNote(user.id, user.username, _hgGb.uncheckedNote).catch(() => {});
+      if (_gH.applied && _hgGb.clipNote) _emitAdminOnlyChatNote(user.id, user.username, _hgGb.clipNote).catch(() => {}); // #129b
     }
     if (_hgGb && _hgGb.skippedNote) _emitAdminOnlyChatNote(user.id, user.username, _hgGb.skippedNote).catch(() => {});
+    if (_hgGb && _hgGb.belowMinNote) _emitAdminOnlyChatNote(user.id, user.username, _hgGb.belowMinNote).catch(() => {}); // #129b
     if (!_hgGbWin) {
-      try { appBonus = await _hgcashApplyAppBonus(user, Number(amount), null); }
+      try { appBonus = await _hgcashApplyAppBonus(user, Number(amount), null, chargeKey || movement.movementId); }
       catch (abErr) { logger.error(`[hgcash-bonus] hook falló user=${user.username}: ${abErr.message}`); }
       if (appBonus.applied) { try { await Transaction.updateOne({ id: _hgDepositTxId }, { $set: { bonus: appBonus.amount } }); } catch (_) {} }
     }
@@ -2365,7 +2438,7 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
     // carga = como mucho UN bono automático. Fallo limpio → sigue pendiente.
     if (!appBonus.applied && !appBonus.blockOthers) { // #127: blockOthers también lo pone el bono general
       try {
-        const _rH = await _applyDailyRoulettePctOnDeposit({ user, amount: Number(amount), origin: 'hgcash', movementId: movement.movementId, depositTxId: _hgDepositTxId });
+        const _rH = await _applyDailyRoulettePctOnDeposit({ user, amount: Number(amount), origin: 'hgcash', movementId: movement.movementId, depositTxId: _hgDepositTxId, refBase: _hgRefBase });
         if (_rH.applied) {
           appBonus = { applied: true, amount: _rH.amount, pct: _rH.pct, kind: 'roulette', rouletteLabel: _rH.label };
           try { await Transaction.updateOne({ id: _hgDepositTxId }, { $set: { bonus: _rH.amount } }); } catch (_) {}
@@ -2379,7 +2452,7 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
     // #117: bono de HISTORIA (+X% reclamado) — después de la ruleta, antes del lote; una carga = como mucho UN bono automático.
     if (!appBonus.applied && !appBonus.blockOthers) {
       try {
-        const _sH = await _applyStoryBonusOnDeposit({ user, amount: Number(amount), origin: 'hgcash', movementId: movement.movementId, depositTxId: _hgDepositTxId });
+        const _sH = await _applyStoryBonusOnDeposit({ user, amount: Number(amount), origin: 'hgcash', movementId: movement.movementId, depositTxId: _hgDepositTxId, refBase: _hgRefBase });
         if (_sH.applied) {
           appBonus = { applied: true, amount: _sH.amount, pct: _sH.pct, kind: 'story', storyLabel: _sH.label };
           try { await Transaction.updateOne({ id: _hgDepositTxId }, { $set: { bonus: _sH.amount } }); } catch (_) {}
@@ -2399,7 +2472,7 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
         if (_lcAmt > 0) {
           await new Promise(r => setTimeout(r, 700));
           // Una excepción acá = no se sabe si salió → se trata como AMBIGUO (no se libera).
-          _lcRes = await jugaygana.creditUserBalanceVerified(user.username, _lcAmt, user.jugayganaUserId || null)
+          _lcRes = await plat.creditUserBalanceVerified(user.username, _lcAmt, user.jugayganaUserId || null, { reference: `vip-hglote-${chargeKey || movement.movementId}`, description: `BONO automático de la carga — +${_lcH.pct}% del lote con regalo "${String(_lcH.label || '').slice(0, 80)}" (carga por banco)`, rolloverFlow: 'bonoAuto', rolloverX: _lcH.rolloverX }) // #129 (#197/#205/#222)
             .catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
         }
         const _lcSt = await _finishLoteBonusCredit(
@@ -2418,7 +2491,7 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
     // Mensaje al cliente (usa /sys_deposit, o /sys_deposit_bonus si hubo bono de lote; si no, fallback).
     let newBalance = null;
     try {
-      const balRes = await jugayganaMovements.getUserBalanceWithRetry(user.username);
+      const balRes = await plat.getUserBalanceWithRetry(user.username);
       if (balRes.success) newBalance = balRes.balance;
     } catch (_) {}
     const balStr = newBalance !== null ? `$${newBalance}` : 'actualizándose 🔄';
@@ -2432,9 +2505,10 @@ async function hgcashAutoCarga({ movement, comprobante, mode }) {
       if (appBonus.kind === 'roulette') clientMsg += `\n🎰 Incluye tu premio de la ruleta diaria: +${appBonus.pct}% extra (ya utilizado).`;
       if (appBonus.kind === 'story') clientMsg += `\n📽️ Incluye tu regalo de la historia: +${appBonus.pct}% extra (ya utilizado).`; // #117
       if (appBonus.kind === 'general') { // #127 texto editable en COMANDOS
+        const _gNote = _rollNote(appBonus.credit); // #129b: vacía salvo que haya entrado en jugaygana.io con rollover
         const _gLine = await renderSystemCommand('/sys_deposit_general_bonus', '🎉 Incluye el BONO GENERAL de carga: +{pct}% extra (${bonus}).',
-          { pct: appBonus.pct, bonus: Number(appBonus.amount).toLocaleString('es-AR') });
-        if (_gLine) clientMsg += '\n' + _gLine;
+          { pct: appBonus.pct, bonus: Number(appBonus.amount).toLocaleString('es-AR'), rollover: _gNote });
+        if (_gLine) clientMsg += '\n' + _gLine + ((_gNote && !_gLine.includes(_gNote.trim().slice(0, 30))) ? _gNote : '');
       }
       const sysMsg = await Message.create({
         id: uuidv4(), senderId: 'admin', senderUsername: 'Sistema', senderRole: 'admin',
@@ -4654,8 +4728,20 @@ app.post('/api/auth/register', authLimiter, registerIpLimiter, async (req, res) 
     }
     
     // Crear usuario en JUGAYGANA PRIMERO
+    // #129 (#197): con "usuarios nuevos en la plataforma nueva" prendido, el alta va a jugaygana.io.
+    const _regOnPartner = await _newUsersOnPartner();
+    if (_regOnPartner && !plat.isValidPartnerUsername(username)) {
+      return res.status(400).json({ error: 'El usuario tiene que tener entre 3 y 18 caracteres: solo letras, números y guion bajo.' });
+    }
     let jgResult = null;
     try {
+      if (_regOnPartner) {
+        const pr = await girox.createPlatformUser({ username, password });
+        jgResult = pr.success
+          ? { success: true, user: {}, _partner: true }
+          : { success: false, alreadyExists: !!pr.alreadyExists, error: girox.errToString(pr.error), code: pr.code, transient: !pr.alreadyExists && (pr.httpStatus == null || pr.httpStatus === 429 || pr.httpStatus >= 500) };
+        if (jgResult.transient) jgResult.error = 'La plataforma no está respondiendo en este momento. Probá de nuevo en 1-2 minutos.';
+      } else
       jgResult = await jugaygana.syncUserToPlatform({
         username: username,
         password: password
@@ -4671,6 +4757,18 @@ app.post('/api/auth/register', authLimiter, registerIpLimiter, async (req, res) 
         // el mensaje ya viene redactado para el cliente, sin prefijo técnico.
         return res.status(400).json({
           error: jgResult.transient ? jgErr : `No se pudo crear el usuario en JUGAYGANA: ${jgErr}`
+        });
+      }
+
+      // #129c: en la rama de jugaygana.io el registro NUNCA vincula. Si el nombre ya existe ahí, la cuenta es de
+      // otra persona (el username es la única prueba de identidad): crear la cuenta local "vinculada" dejaba la
+      // plata de un cliente en la cuenta de otro. Igual que el gemelo: 400 USERNAME_TAKEN, sin cuenta local.
+      // (La vinculación de una cuenta existente de la JUGAYGANA vieja no cambia: sigue como estaba.)
+      if (_regOnPartner && !jgResult.success) {
+        logger.warn(`[Register] ${username} ya existe en jugaygana.io — registro público rechazado (no se vincula)`);
+        return res.status(400).json({
+          error: 'Ese nombre de usuario ya está en uso. Si ya tenés una cuenta, iniciá sesión.',
+          code: 'USERNAME_TAKEN'
         });
       }
 
@@ -4731,7 +4829,9 @@ app.post('/api/auth/register', authLimiter, registerIpLimiter, async (req, res) 
       isActive: true,
       jugayganaUserId: jgResult.jugayganaUserId || jgResult.user?.user_id,
       jugayganaUsername: jgResult.jugayganaUsername || jgResult.user?.user_name,
-      jugayganaSyncStatus: jgResult.alreadyExists ? 'linked' : 'synced',
+      jugayganaSyncStatus: jgResult._partner ? 'not_applicable' : (jgResult.alreadyExists ? 'linked' : 'synced'),
+      // #129 (#197): alta directa en jugaygana.io
+      ...(jgResult._partner ? { platform: 'partner', platformMigratedAt: new Date(), partnerPasswordSynced: true, partnerTeam: plat.teamForUsername(username) } : {}),
       // Campos de referido
       referralCode: newReferralCode,
       referredByUserId: isValidReferral ? referrer.id : null,
@@ -4888,8 +4988,22 @@ app.post('/api/auth/register-quick', authLimiter, registerIpLimiter, async (req,
     }
 
     // Crear en JUGAYGANA primero (igual que el flujo normal).
+    // #129c: con "usuarios nuevos en la plataforma nueva" prendido, el alta va a jugaygana.io — la MISMA rama que
+    // /api/auth/register (validación del nombre, alta con la key del equipo, y nunca vincular un nombre ya tomado).
+    // Con el interruptor apagado este registro queda exactamente como antes.
+    const _regOnPartner = await _newUsersOnPartner();
+    if (_regOnPartner && !plat.isValidPartnerUsername(username)) {
+      return res.status(400).json({ error: 'El usuario tiene que tener entre 3 y 18 caracteres: solo letras, números y guion bajo.' });
+    }
     let jgResult = null;
     try {
+      if (_regOnPartner) {
+        const pr = await girox.createPlatformUser({ username, password });
+        jgResult = pr.success
+          ? { success: true, user: {}, _partner: true }
+          : { success: false, alreadyExists: !!pr.alreadyExists, error: girox.errToString(pr.error), code: pr.code, transient: !pr.alreadyExists && (pr.httpStatus == null || pr.httpStatus === 429 || pr.httpStatus >= 500) };
+        if (jgResult.transient) jgResult.error = 'La plataforma no está respondiendo en este momento. Probá de nuevo en 1-2 minutos.';
+      } else
       jgResult = await jugaygana.syncUserToPlatform({ username, password });
       if (!jgResult.success && !jgResult.alreadyExists) {
         // Mismo criterio que /api/auth/register (ver comentario allá).
@@ -4897,6 +5011,14 @@ app.post('/api/auth/register-quick', authLimiter, registerIpLimiter, async (req,
         logger.warn(`[register-quick] JUGAYGANA rechazó a ${username}: [${jgResult.code || 'n/a'}] ${jgErr}`);
         return res.status(400).json({
           error: jgResult.transient ? jgErr : `No se pudo crear el usuario en JUGAYGANA: ${jgErr}`
+        });
+      }
+      // #129c: en jugaygana.io nunca se vincula un nombre que ya existe (ver /api/auth/register).
+      if (_regOnPartner && !jgResult.success) {
+        logger.warn(`[register-quick] ${username} ya existe en jugaygana.io — registro rechazado (no se vincula)`);
+        return res.status(400).json({
+          error: 'Ese nombre de usuario ya está en uso. Si ya tenés una cuenta, iniciá sesión.',
+          code: 'USERNAME_TAKEN'
         });
       }
     } catch (jgError) {
@@ -4932,7 +5054,9 @@ app.post('/api/auth/register-quick', authLimiter, registerIpLimiter, async (req,
       isActive: true,
       jugayganaUserId: jgResult.jugayganaUserId || jgResult.user?.user_id,
       jugayganaUsername: jgResult.jugayganaUsername || jgResult.user?.user_name,
-      jugayganaSyncStatus: jgResult.alreadyExists ? 'linked' : 'synced',
+      jugayganaSyncStatus: jgResult._partner ? 'not_applicable' : (jgResult.alreadyExists ? 'linked' : 'synced'),
+      // #129c (#197): alta directa en jugaygana.io (mismos campos que /api/auth/register)
+      ...(jgResult._partner ? { platform: 'partner', platformMigratedAt: new Date(), partnerPasswordSynced: true, partnerTeam: plat.teamForUsername(username) } : {}),
       referralCode: newReferralCode,
       // Atribución de campaña
       acquisitionCampaign: normalizedCode,
@@ -5258,7 +5382,11 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     // Intentar login en JUGAYGANA para obtener token de sesión (best-effort).
     // Admin roles have no counterpart in JUGAYGANA, so skip entirely.
     let jugayganaToken = null;
-    if (!isAdminRole(userObj.role)) {
+    // #129 (#197): login de un jugador → mudanza en segundo plano (si le toca) y, si ya está mudado,
+    // réplica de su clave real en jugaygana.io (una sola vez).
+    if (userObj.role === 'user') plat.migrateThenSyncPassword(userId, password || null);
+    // #129 (#198): un usuario mudado ya no tiene cuenta usable en JUGAYGANA (clave al azar): no intentar entrar ahí.
+    if (!isAdminRole(userObj.role) && userObj.platform !== 'partner') {
       try {
         const jgLogin = await jugayganaService.loginAsUser(userObj.username, password);
         if (jgLogin.success) {
@@ -5416,6 +5544,8 @@ app.get('/api/auth/verify', authMiddleware, async (req, res) => {
     if (!user) {
       return res.status(401).json({ error: 'Usuario no encontrado' });
     }
+    // #129 (#197): abrir la app es uno de los momentos en que se muda al usuario (segundo plano, si le toca).
+    if (user.role === 'user') plat.migrateInBackground(user.id, 'app_open');
     
     res.json({
       valid: true,
@@ -5553,7 +5683,7 @@ async function syncPasswordToJugaygana(user, newPassword, context) {
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
-      const jgResult = await jugayganaService.changeUserPasswordAsAdmin(user.username, newPassword);
+      const jgResult = await plat.changeUserPasswordAsAdmin(user.username, newPassword); // #129 (#197): a la plataforma de ESE usuario
       if (jgResult.success) {
         logger.info(`[pwd-sync] Sincronizada con JUGAYGANA (${context}) para ${user.username} en intento ${attempt}/${MAX_ATTEMPTS}`);
         return { success: true, attempts: attempt };
@@ -5932,6 +6062,10 @@ app.post('/api/auth/platform-login', authMiddleware, async (req, res) => {
       return res.status(401).json({ error: 'Contraseña incorrecta' });
     }
 
+    // #129 (#203): un usuario mudado ya no opera en JUGAYGANA (cuenta cerrada): acá no se intenta entrar a la vieja.
+    if (user.platform === 'partner') {
+      return res.status(410).json({ error: 'Tu cuenta ya está en la plataforma nueva: entrá desde el botón del casino.', platform: 'partner' });
+    }
     const jgLogin = await jugayganaService.loginAsUser(user.username, password);
     if (!jgLogin.success) {
       return res.status(502).json({ error: `No se pudo iniciar sesión en la plataforma: ${jgLogin.error}` });
@@ -5946,6 +6080,504 @@ app.post('/api/auth/platform-login', authMiddleware, async (req, res) => {
     logger.error(`Error en platform-login: ${error.message}`);
     res.status(500).json({ error: 'Error del servidor' });
   }
+});
+
+// ============================================================================
+// #129 MUDANZA A JUGAYGANA.IO (Partner API) — usuario por usuario
+// (réplica al pie de la letra de #197–#206 y #222 de AUTOREEMBOLSOSjygactivo; los #NNN de los comentarios de este bloque son los de ESE repo)
+// ============================================================================
+// Todo APAGADO por defecto: sin credenciales cargadas o con el modo en "off", la app
+// opera 100% sobre JUGAYGANA como siempre. El motor vive en src/services/platform.js.
+//
+// Credenciales de la plataforma nueva: `Config['platformPartner']` = { apiUrl, apiKeyEnc,
+// apiKeyLast4, playUrl } (la key cifrada con JWT_SECRET, igual que hgcash). El panel MANDA
+// sobre las env vars GIROX_API_URL / GIROX_API_KEY / GIROX_PLAY_URL (el cliente las lee
+// de process.env en cada request, así que alcanza con pisarlas acá).
+const _partnerEnvBase = {
+  url: process.env.GIROX_API_URL || '', key: process.env.GIROX_API_KEY || '', play: process.env.GIROX_PLAY_URL || ''
+};
+let _partnerEnvBaseTaken = false;
+let _partnerTeamsMeta = [];
+let _partnerMeta = { source: 'none', apiUrl: null, playUrl: null, apiKeyLast4: null, updatedBy: null, updatedAt: null, decryptError: false };
+async function _loadPartnerCredentials() {
+  try {
+    // Los secrets de SSM entran en el bootstrap async: la foto de las env "de base" se toma
+    // en la primera carga (8 s después del arranque), no al require().
+    // Mientras el panel NO esté pisando las env, lo que haya en process.env ES la base (SSM/EB).
+    if (!_partnerEnvBaseTaken) {
+      _partnerEnvBase.url = process.env.GIROX_API_URL || ''; _partnerEnvBase.key = process.env.GIROX_API_KEY || ''; _partnerEnvBase.play = process.env.GIROX_PLAY_URL || '';
+    }
+    const c = await getConfig('platformPartner', null);
+    let key = null, decryptError = false;
+    if (c && c.apiKeyEnc) { try { key = _credDecrypt(c.apiKeyEnc); } catch (_) { decryptError = true; } }
+    const url = (c && c.apiUrl) || _partnerEnvBase.url;
+    const useKey = key || _partnerEnvBase.key;
+    const play = (c && c.playUrl) || _partnerEnvBase.play || 'https://jugaygana.io';
+    if (url) process.env.GIROX_API_URL = url; else delete process.env.GIROX_API_URL;
+    if (useKey) process.env.GIROX_API_KEY = useKey; else delete process.env.GIROX_API_KEY;
+    process.env.GIROX_PLAY_URL = play;
+    _partnerEnvBaseTaken = !!(key || (c && (c.apiUrl || c.playUrl))); // true = las env están pisadas por el panel
+    _partnerMeta = {
+      source: key ? 'panel' : (_partnerEnvBase.key ? 'env' : 'none'),
+      apiUrl: url || null, playUrl: play,
+      apiKeyLast4: key ? (c.apiKeyLast4 || String(key).slice(-4)) : (_partnerEnvBase.key ? String(_partnerEnvBase.key).slice(-4) : null),
+      updatedBy: (c && c.updatedBy) || null, updatedAt: (c && c.updatedAt) || null, decryptError
+    };
+    // EQUIPOS: una key por equipo (cifrada). Se le pasan descifradas al motor, que elige por el inicio del username.
+    const teams = [];
+    for (const t of ((c && Array.isArray(c.teams)) ? c.teams : [])) {
+      let tk = null;
+      if (t.apiKeyEnc) { try { tk = _credDecrypt(t.apiKeyEnc); } catch (_) { decryptError = true; } }
+      teams.push({ id: t.id, name: t.name, prefixes: t.prefixes || [], key: tk });
+    }
+    plat.setTeams(teams);
+    _partnerTeamsMeta = ((c && Array.isArray(c.teams)) ? c.teams : []).map(t => ({
+      id: t.id, name: t.name, prefixes: t.prefixes || [], apiKeyLast4: t.apiKeyLast4 || null,
+      hasKey: !!(teams.find(x => x.id === t.id) || {}).key, updatedBy: t.updatedBy || null, updatedAt: t.updatedAt || null
+    }));
+    _partnerMeta.decryptError = decryptError;
+    if (decryptError) logger.error('[partner] alguna API key del panel NO se pudo descifrar (¿cambió JWT_SECRET?)');
+  } catch (e) { logger.warn(`[partner] no se pudieron leer las credenciales: ${e.message}`); }
+}
+setTimeout(() => { _loadPartnerCredentials(); }, 8 * 1000);
+setInterval(() => { _loadPartnerCredentials(); }, 30 * 1000);
+
+// Alertas y notas del motor de mudanza.
+plat.setHooks({
+  alert: async (text) => {
+    logger.warn(`[mudanza] ${text}`);
+    // #129 (adaptación de este repo): acá no hay Telegram (telegramAlert es un stub inerte) → la alerta llega EN VIVO por
+    // socket ('security_alert'), además del log. #129c: SOLO a los admins generales (sala 'admins_general': la sección
+    // Mudanza es solo de ellos) y con `kind:'mudanza'` para que el panel la muestre entera, fija, y refresque el contador
+    // del ítem 🚚 Mudanza (que es lo que queda si nadie estaba mirando: `attention` de GET /api/admin/platform/status).
+    try { io.to('admins_general').emit('security_alert', { kind: 'mudanza', username: 'MUDANZA', message: `🚚 MUDANZA — ${text}`, at: new Date() }); } catch (_) {}
+    if (telegramAlert.isEnabled()) await telegramAlert.send(`<b>${telegramAlert.esc(_projectLabel())}</b> — MUDANZA\n${telegramAlert.esc(text)}`);
+  },
+  note: (userId, username, content) => _emitAdminOnlyChatNote(userId, username, content),
+  loadTeams: () => _loadPartnerCredentials() // primera operación tras el arranque: leer las keys de los equipos antes de firmar
+});
+
+// ROLLOVER GLOBAL de bonos en la plataforma nueva (misma regla que el gemelo sobre 1girox):
+// Config['bonusRolloverGlobal'] = { enabled, x }, default encendido x3. Aplica a todo bono
+// automático salvo devoluciones de retiro y comisiones de referidos (ignoreGlobalRollover).
+let _grCache = null, _grAt = 0;
+async function getGlobalBonusRollover({ fresh = false } = {}) {
+  if (!fresh && _grCache && (Date.now() - _grAt) < 30000) return _grCache;
+  const raw = await getConfig('bonusRolloverGlobal', null).catch(() => null);
+  let allowed = null;
+  try { const pc = await girox.getPlatformConfig(); allowed = pc && pc.bonus && pc.bonus.multipliers; } catch (_) {}
+  _grCache = bonusRollover.resolveGlobalRollover(raw, allowed); _grAt = Date.now();
+  _grCache.fallback = _giftFallbackFromCfg(raw); // #222
+  if (raw && raw.mergeOffAt) { _grCache.mergeOffAt = raw.mergeOffAt; _grCache.mergeOffWhy = raw.mergeOffWhy || null; }
+  return _grCache;
+}
+girox.setRolloverResolver(async () => { const g = await getGlobalBonusRollover(); return g.enabled ? g.effective : null; });
+
+// #222 (réplica #236–#239 de CARGASGIROXactivo) REGALO CON ROLLOVER A UN JUGADOR QUE YA TIENE UN BONO ACTIVO en jugaygana.io.
+// Otorgarle otro bono con rollover PISA el anterior; antes ese regalo salía como depósito con rollover y el panel de la
+// plataforma lo mostraba como "Carga" (descuadra el cierre). Modo en Config['bonusRolloverGlobal'].fallback:
+//   'merge' (default) = UNIFICAR: un bono nuevo por (resto del bono viejo + regalo) con el rollover del regalo; figura como BONO.
+//   'deposit'         = depósito con rollover (lo de antes; figura como CARGA).
+//   'bonus0'          = bono SIN rollover (figura como Bono, pero ese regalo queda retirable).
+// Solo existe en jugaygana.io: un usuario de la JUGAYGANA vieja nunca pasa por acá. Detalle en giroxService (`_giftFallbackMode`).
+function _giftFallbackFromCfg(raw) { return raw && (raw.fallback === 'deposit' || raw.fallback === 'bonus0') ? raw.fallback : 'merge'; }
+girox.setGiftFallbackResolver(async () => (await getGlobalBonusRollover()).fallback);
+// Si una unificación deja al jugador con MÁS de lo esperado (la plataforma no debitó el bono viejo), se apaga sola
+// (vuelve a 'deposit') y se avisa: es plata, no se sigue a ciegas.
+girox.setGiftMergeAnomalyHook(async (a) => {
+  try {
+    const raw = (await getConfig('bonusRolloverGlobal', null).catch(() => null)) || {};
+    const why = `el saldo de un jugador subió $${a.gained} con un regalo de $${a.gift} (bono anterior $${a.old})`;
+    const ok = await setConfig('bonusRolloverGlobal', Object.assign({}, raw, { enabled: raw.enabled !== false, x: raw.x != null ? raw.x : bonusRollover.BONUS_ROLLOVER_DEFAULT.x, fallback: 'deposit', mergeOffAt: new Date().toISOString(), mergeOffWhy: why, updatedBy: 'sistema', updatedAt: new Date() }));
+    _grCache = null;
+    const msg = `🛑 UNIFICACIÓN DE BONOS ${ok ? 'APAGADA' : 'ANÓMALA (NO se pudo apagar: apagarla a mano)'} — ${a.username}: el saldo subió $${a.gained} y el regalo era $${a.gift} (bono anterior $${a.old}, ref ${a.reference || '-'}). jugaygana.io no habría debitado el bono viejo. Los regalos a jugadores con bono activo vuelven a salir por depósito con rollover hasta revisarlo (COMANDOS → Rollover de regalos y bonos).`;
+    logger.error('[gift-merge] ' + msg);
+    try { io.to('admins').emit('security_alert', { username: a.username, message: msg, at: new Date() }); } catch (_) {} // #129: sin Telegram en este repo
+    try { if (telegramAlert.isEnabled()) await telegramAlert.send(`🛑 <b>${telegramAlert.esc(_projectLabel())}</b>\n${telegramAlert.esc(msg)}`); } catch (_) {}
+  } catch (e) { try { logger.error('[gift-merge] no se pudo apagar: ' + e.message); } catch (_) {} }
+});
+// Marca en la Transaction de un regalo de por qué vía salió en jugaygana.io (solo si NO fue un bono normal):
+// `creditedAs:'deposit'` = la plataforma lo muestra como Carga · `mergedBonus` = resto del bono anterior que se unificó.
+// Con un resultado de la JUGAYGANA vieja devuelve {} (no cambia nada). El monto del regalo es SIEMPRE el pedido.
+function _giftMetaFields(r) {
+  if (!r || !r.success || r.platform !== 'partner') return {};
+  if (r.mergedOld) return { creditedAs: 'bonus', mergedBonus: Number(r.mergedOld) };
+  if (r.creditedAs !== 'wager' && r.creditedAs !== 'deposit') return {};
+  return Object.assign({ creditedAs: r.creditedAs }, r.creditedAs === 'deposit' && r.fallbackReason ? { giftFallback: String(r.fallbackReason).slice(0, 200) } : {});
+}
+function _giftMeta(r) { const f = _giftMetaFields(r); return Object.keys(f).length ? { metadata: f } : {}; }
+
+// #205 ROLLOVER POR TIPO DE REGALO — Config['giftRollover'] = { refund, fire, roulette, bonoAuto, bonoManual }
+// (cada uno = cuántas veces hay que jugarlo; 0 = sin rollover). Editable en COMANDOS (admin general).
+// Regalos arrancan en 0 (apagado); los bonos, si nadie los tocó, siguen al rollover global (def. x3).
+// Solo aplica a usuarios en jugaygana.io (la JUGAYGANA vieja no tiene rollover por API).
+const GIFT_ROLLOVER_FLOWS = [
+  { key: 'refund', label: '💸 Reembolsos (diario, semanal y mensual)', def: 0 },
+  { key: 'fire', label: '🔥 Premios del fueguito', def: 0 },
+  { key: 'roulette', label: '🎡 Ruleta diaria (premios en plata)', def: 0 },
+  { key: 'bonoAuto', label: '🎁 Bonos automáticos de la carga (bono app, % de lote y bono general sin rollover propio)', def: null },
+  { key: 'bonoManual', label: '🧑‍💼 Bonos que da un agente (bono de la carga y botón Bonificación)', def: null },
+  { key: 'sorteo', label: '🏆 Premios de sorteos (SORTEO EXTRA y quincenales, en plata)', def: 0 } // #225
+];
+let _gfrCache = null, _gfrAt = 0;
+async function getGiftRollover({ fresh = false } = {}) {
+  if (!fresh && _gfrCache && (Date.now() - _gfrAt) < 30000) return _gfrCache;
+  const raw = (await getConfig('giftRollover', null).catch(() => null)) || {};
+  const g = await getGlobalBonusRollover({ fresh });
+  const flows = GIFT_ROLLOVER_FLOWS.map((f) => {
+    const saved = raw[f.key];
+    const has = saved != null && bonusRollover.BONUS_ROLLOVER_OPTIONS.includes(Math.round(Number(saved)));
+    const x = has ? Math.round(Number(saved)) : (f.def != null ? f.def : (g.enabled ? g.x : 0));
+    // x > 0 que la plataforma no permite → el permitido más cercano hacia arriba (misma regla que el global).
+    const effective = x > 0 ? bonusRollover.resolveGlobalRollover({ enabled: true, x }, g.allowed).effective : 0;
+    return { key: f.key, label: f.label, x, effective, snapped: effective !== x, isDefault: !has };
+  });
+  _gfrCache = { flows, options: bonusRollover.BONUS_ROLLOVER_OPTIONS.slice() }; _gfrAt = Date.now();
+  return _gfrCache;
+}
+plat.setGiftRolloverResolver(async (flow) => {
+  const c = await getGiftRollover();
+  const f = c.flows.find((x) => x.key === flow);
+  return f ? f.effective : null;
+});
+// Frase para el cliente cuando su regalo entró con rollover ('' si entró libre).
+function _rollNote(credit) {
+  const r = Math.round(Number(credit && credit.rolloverApplied) || 0);
+  // #222: unificado con el bono que ya tenía → el objetivo es sobre el bono entero (anterior + regalo).
+  if (r > 0 && credit && credit.mergedTotal) return ` Se sumó al bono que ya tenías: ahora tenés un solo bono de $${Math.round(Number(credit.mergedTotal)).toLocaleString('es-AR')} con rollover x${r} (hay que jugarlo ${r} ${r === 1 ? 'vez' : 'veces'} para poder retirarlo).`;
+  return r > 0 ? ` Entra como bono con rollover x${r}: jugalo ${r} ${r === 1 ? 'vez' : 'veces'} y después lo podés retirar.` : '';
+}
+
+// Disparos de la mudanza + tick (cada instancia; todo es idempotente por candados atómicos).
+setInterval(() => { plat.migrationTick().catch(() => {}); }, 60 * 1000);
+
+/** ¿Los usuarios NUEVOS se crean directo en la plataforma nueva? */
+async function _newUsersOnPartner() {
+  try {
+    const cfg = await plat.getMigrationConfig();
+    return cfg.newUsersOnPartner === true && plat.partnerEnabled();
+  } catch (_) { return false; }
+}
+
+// Lo que necesita la PWA para el botón del casino: si este usuario ya entra con link directo.
+app.get('/api/platform/info', authMiddleware, async (req, res) => {
+  try {
+    // #200: username/partnerTeam/platformMigrating hacen falta para decidir (antes faltaba username → en modo "lista" daba
+    // siempre "no le toca" y la PWA abría la página vieja mientras la mudanza corría por detrás).
+    const u = await User.findOne({ id: req.user.userId }).select('id username role platform platformMigrating partnerTeam').lean();
+    if (u && u.role === 'user') plat.migrateInBackground(u.id, 'app_open');
+    const partner = !!(u && u.platform === 'partner');
+    // `sso` también es true si a este usuario le toca mudarse: así el botón del casino pasa por
+    // /api/platform/session, que espera a que la mudanza termine antes de abrir nada.
+    const soon = !partner && !!u && u.role === 'user' && (u.platformMigrating === true || await plat.wouldMigrate(u));
+    res.json({ success: true, sso: partner || soon, url: partner ? girox.getPlayUrl() : getCasinoPlayUrl() });
+  } catch (e) { res.json({ success: true, sso: false, url: getCasinoPlayUrl() }); }
+});
+// Botón del casino (#200: la PWA pasa SIEMPRE por acá y abre solo lo que devuelve esto; sin `url` no abre nada).
+// Mudado → entrada directa a jugaygana.io (o su página). Mudándose → pending. Sigue en la vieja (no le toca o
+// quedó frenado con su saldo allá) → página vieja. Ante cualquier duda → error, NUNCA la página vieja.
+app.post('/api/platform/session', authMiddleware, async (req, res) => {
+  try {
+    // Si le toca mudarse, se muda ACÁ y se espera: nunca se le abre la plataforma vieja con el saldo ya retirado.
+    const prep = await plat.prepareCasino(req.user.userId);
+    if (prep.pending) return res.json({ success: false, pending: true, message: plat.MIGRATING_MSG });
+    if (prep.error) return res.json({ success: false, error: 'No pudimos abrir el casino. Probá de nuevo en unos segundos.' });
+    if (!prep.partner) return res.json({ success: false, url: getCasinoPlayUrl() });
+    const r = await plat.createCasinoSession(req.user.username);
+    if (r.success) return res.json({ success: true, url: r.redirectUrl });
+    if (r.notPartner) return res.json({ success: false, url: getCasinoPlayUrl() });
+    logger.warn(`[partner] SSO de ${req.user.username} falló: ${r.error}`);
+    res.json({ success: false, url: r.playUrl || girox.getPlayUrl(), error: 'No se pudo abrir la sesión directa' });
+  } catch (e) {
+    logger.error(`[partner] /api/platform/session: ${e.message}`);
+    res.json({ success: false, error: 'No pudimos abrir el casino. Probá de nuevo en unos segundos.' }); // #200: sin url → la PWA no abre nada
+  }
+});
+
+// ---------- Panel (solo admin general) ----------
+function _platAdminOnly(req, res) {
+  if (!req.user || req.user.role !== 'admin') { res.status(403).json({ error: 'Solo el administrador general' }); return false; }
+  return true;
+}
+app.get('/api/admin/platform/status', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    // #129c: `?only=attention` = consulta LIVIANA para el contador del ítem 🚚 Mudanza (no arma las estadísticas).
+    if (req.query && req.query.only === 'attention') return res.json({ success: true, attention: await _fireHoldsIntoAttention(await plat.migrationAttention()) });
+    await _loadPartnerCredentials();
+    const [cfg, stats, rollover, attention] = await Promise.all([plat.getMigrationConfig({ fresh: true }), plat.migrationStats(), getGlobalBonusRollover({ fresh: true }), plat.migrationAttention().then(_fireHoldsIntoAttention)]);
+    res.json({ success: true, partner: Object.assign({ enabled: plat.partnerEnabled() }, _partnerMeta), teams: _partnerTeamsMeta, config: cfg, stats, rollover, attention });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/partner', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = req.body || {};
+    const cur = (await getConfig('platformPartner', null)) || {};
+    const next = Object.assign({}, cur);
+    if (b.apiUrl !== undefined) {
+      const u = String(b.apiUrl || '').trim().replace(/\/+$/, '');
+      if (u && !/^https:\/\/[^\s]+$/i.test(u)) return res.status(400).json({ error: 'La URL de la API tiene que empezar con https://' });
+      next.apiUrl = u || null;
+    }
+    if (b.playUrl !== undefined) {
+      const p = _cleanCasinoUrl(b.playUrl);
+      if (p === null) return res.status(400).json({ error: 'La página del casino no es una dirección válida' });
+      next.playUrl = p || null;
+    }
+    if (b.clearKey === true) { next.apiKeyEnc = null; next.apiKeyLast4 = null; }
+    else if (b.apiKey !== undefined && String(b.apiKey).trim()) {
+      const k = String(b.apiKey).trim();
+      if (!/^pk_[A-Za-z0-9_]{10,}$/.test(k)) return res.status(400).json({ error: 'La API key no tiene el formato esperado (pk_…)' });
+      next.apiKeyEnc = _credEncrypt(k); next.apiKeyLast4 = k.slice(-4);
+    }
+    next.updatedBy = req.user.username; next.updatedAt = new Date();
+    await setConfig('platformPartner', next);
+    await _loadPartnerCredentials();
+    const ping = plat.partnerEnabled() ? await girox.ping() : { ok: false, estado: 'sin_configurar', detalle: 'Falta la URL o la key' };
+    logger.warn(`[partner] credenciales actualizadas por ${req.user.username} — prueba: ${ping.estado}`);
+    res.json({ success: true, partner: Object.assign({ enabled: plat.partnerEnabled() }, _partnerMeta), ping });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/partner/test', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    await _loadPartnerCredentials();
+    const ping = await girox.ping();
+    let config = null;
+    if (ping.ok) { try { config = await girox.getPlatformConfig({ force: true }); } catch (_) {} }
+    res.json({ success: true, ping, config });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// EQUIPOS: nombre + inicios de username + API key propia. Alta / edición (con `id`).
+app.post('/api/admin/platform/teams', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = req.body || {};
+    const cur = (await getConfig('platformPartner', null)) || {};
+    const teams = Array.isArray(cur.teams) ? cur.teams.slice() : [];
+    const name = String(b.name || '').trim().slice(0, 40);
+    if (!name) return res.status(400).json({ error: 'Poné el nombre del equipo' });
+    const prefixes = Array.from(new Set((Array.isArray(b.prefixes) ? b.prefixes : String(b.prefixes || '').split(/[\s,;]+/))
+      .map(x => String(x || '').trim().toLowerCase()).filter(Boolean)));
+    if (!prefixes.length) return res.status(400).json({ error: 'Poné al menos un inicio de usuario (por ejemplo: ato)' });
+    for (const pre of prefixes) {
+      if (!/^[a-z0-9_]{1,18}$/.test(pre)) return res.status(400).json({ error: `El inicio "${pre}" no es válido: solo letras, números y guion bajo` });
+    }
+    const idx = b.id ? teams.findIndex(t => t.id === String(b.id)) : -1;
+    if (b.id && idx < 0) return res.status(404).json({ error: 'Equipo no encontrado' });
+    for (const t of teams) {
+      if (idx >= 0 && t.id === teams[idx].id) continue;
+      const clash = (t.prefixes || []).find(x => prefixes.includes(x));
+      if (clash) return res.status(400).json({ error: `El inicio "${clash}" ya es del equipo ${t.name}` });
+      if (String(t.name).toLowerCase() === name.toLowerCase()) return res.status(400).json({ error: 'Ya hay un equipo con ese nombre' });
+    }
+    const team = idx >= 0 ? Object.assign({}, teams[idx]) : { id: 't' + uuidv4().replace(/-/g, '').slice(0, 8) };
+    team.name = name; team.prefixes = prefixes;
+    const k = String(b.apiKey || '').trim();
+    let keyTest = null;
+    if (k) {
+      if (!/^pk_[A-Za-z0-9_]{10,}$/.test(k)) return res.status(400).json({ error: 'La API key no tiene el formato esperado (pk_…)' });
+      if (!girox.getBaseUrl()) return res.status(400).json({ error: 'Primero cargá la URL de la API (paso 1)' });
+      // Se prueba ANTES de guardar: una key rechazada no entra.
+      const probe = await girox.readPlayerWithKey(k, 'zz_probe_' + Date.now().toString(36).slice(-8));
+      if (probe.code !== 'player_not_found') {
+        return res.status(400).json({ error: 'La plataforma no aceptó esa key: ' + girox.errToString(probe.error || probe.code || 'sin respuesta') });
+      }
+      keyTest = 'ok';
+      team.apiKeyEnc = _credEncrypt(k); team.apiKeyLast4 = k.slice(-4);
+    } else if (!team.apiKeyEnc) {
+      return res.status(400).json({ error: 'Falta la API key del equipo' });
+    }
+    team.updatedBy = req.user.username; team.updatedAt = new Date();
+    if (idx >= 0) teams[idx] = team; else teams.push(team);
+    await setConfig('platformPartner', Object.assign({}, cur, { teams }));
+    await _loadPartnerCredentials();
+    logger.warn(`[partner] equipo ${team.name} (${prefixes.join(', ')}) ${idx >= 0 ? 'editado' : 'creado'} por ${req.user.username}`);
+    res.json({ success: true, teams: _partnerTeamsMeta, keyTest });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/admin/platform/teams/:id', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const id = String(req.params.id);
+    const used = await User.countDocuments({ partnerTeam: id });
+    if (used > 0) return res.status(400).json({ error: `No se puede borrar: ${used} usuarios ya están en jugaygana.io con la key de este equipo. Sin esa key no se les puede cargar ni retirar.` });
+    const cur = (await getConfig('platformPartner', null)) || {};
+    const teams = (Array.isArray(cur.teams) ? cur.teams : []).filter(t => t.id !== id);
+    await setConfig('platformPartner', Object.assign({}, cur, { teams }));
+    await _loadPartnerCredentials();
+    logger.warn(`[partner] equipo ${id} borrado por ${req.user.username}`);
+    res.json({ success: true, teams: _partnerTeamsMeta });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Reanudar la mudanza de un equipo que se frenó sola (sin fichas).
+app.post('/api/admin/platform/teams/:id/resume', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const cfg = await plat.getMigrationConfig({ fresh: true });
+    const pt = Object.assign({}, cfg.pausedTeams); delete pt[String(req.params.id)];
+    const next = await plat.saveMigrationConfig({ pausedTeams: pt }, req.user.username);
+    res.json({ success: true, config: next });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/migration/config', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = req.body || {};
+    const patch = {};
+    if (b.mode !== undefined) {
+      if (!['off', 'list', 'all'].includes(b.mode)) return res.status(400).json({ error: 'Modo inválido' });
+      if (b.mode !== 'off' && !plat.partnerEnabled()) return res.status(400).json({ error: 'Primero cargá la URL y la key de jugaygana.io' });
+      patch.mode = b.mode;
+    }
+    if (b.usernames !== undefined) {
+      patch.usernames = (Array.isArray(b.usernames) ? b.usernames : String(b.usernames || '').split(/[\s,;]+/)).map(x => String(x || '').trim().replace(/^@/, '')).filter(Boolean);
+    }
+    if (b.capARS !== undefined) {
+      const n = Number(b.capARS);
+      if (!Number.isFinite(n) || n < 0) return res.status(400).json({ error: 'Tope inválido' });
+      patch.capARS = n;
+    }
+    if (b.paused !== undefined) { patch.paused = b.paused === true; patch.pausedReason = b.paused === true ? `Pausada por ${req.user.username}` : null; }
+    if (b.createMissing !== undefined) patch.createMissing = b.createMissing === true;
+    if (b.lockOldAccount !== undefined) patch.lockOldAccount = b.lockOldAccount === true; // #198
+    if (b.newUsersOnPartner !== undefined) {
+      if (b.newUsersOnPartner === true && !plat.partnerEnabled()) return res.status(400).json({ error: 'Primero cargá la URL y la key de jugaygana.io' });
+      patch.newUsersOnPartner = b.newUsersOnPartner === true;
+    }
+    const cfg = await plat.saveMigrationConfig(patch, req.user.username);
+    logger.warn(`[mudanza] config cambiada por ${req.user.username}: ${JSON.stringify(Object.assign({}, patch, patch.usernames ? { usernames: patch.usernames.length + ' usuarios' } : {}))}`);
+    res.json({ success: true, config: cfg });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.get('/api/admin/platform/migrations', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const rows = await plat.listMigrations({ status: req.query.status || null, q: req.query.q || null, limit: req.query.limit || 100 });
+    res.json({ success: true, migrations: rows });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// #129d (solo lectura): mudanzas terminadas que pudieron sufrir la carrera de la versión anterior (retiro hecho en la vieja y
+// nada cargado en la nueva). No mueve plata: es una lista para revisar a mano. Ver `plat.migrationSuspects`.
+app.get('/api/admin/platform/migration/suspects', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try { res.json(Object.assign({ success: true }, await plat.migrationSuspects({ limit: req.query.limit || 300 }))); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+// Mudar YA a un usuario puntual (saltea modo / lista / pausa / tope). Sirve para la primera
+// prueba y para aprobar a los que superan el tope.
+app.post('/api/admin/platform/migrate-user', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    if (!plat.partnerEnabled()) return res.status(400).json({ error: 'Primero cargá la URL y la key de jugaygana.io' });
+    const name = String((req.body && req.body.username) || '').trim().replace(/^@/, '');
+    const u = name ? await findUserByUsernameCI(name) : null;
+    if (!u) return res.status(404).json({ error: 'Usuario no encontrado' });
+    if (u.role !== 'user') return res.status(400).json({ error: 'Solo se mudan cuentas de jugador' });
+    const r = await plat.migrateUser(u.id, { force: true, trigger: 'admin', by: req.user.username });
+    const m = (await plat.listMigrations({ q: u.username, limit: 5 })).find(x => x.userId === u.id) || null;
+    logger.warn(`[mudanza] ${req.user.username} forzó la mudanza de ${u.username}: ${r.status}`);
+    res.json({ success: true, result: r, migration: m });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/migrations/:userId/resolve', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const w = req.body && req.body.withdrawn;
+    if (w !== true && w !== false) return res.status(400).json({ error: 'Indicá si el retiro en JUGAYGANA se hizo o no' });
+    const r = await plat.resolveReview(String(req.params.userId), { withdrawn: w, by: req.user.username, confirmDropped: !!(req.body && req.body.confirmDropped === true) });
+    // #129e: "NO se hizo" con el saldo de la vieja ya bajado ese monto ⇒ 409 `BALANCE_DROPPED`: el panel muestra los números y pide confirmar.
+    if (!r.ok) return res.status(r.code === 'BALANCE_DROPPED' ? 409 : 400).json(r.code ? { error: r.error, code: r.code, oldBalance: r.oldBalance, balance: r.balance, amount: r.amount } : { error: r.error });
+    logger.warn(`[mudanza] ${req.user.username} resolvió la revisión de ${req.params.userId}: retiro ${w ? 'SÍ' : 'NO'} hecho`);
+    res.json({ success: true, result: r.result });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// #129f (N1-iii): mudanzas marcadas "saldo menor al esperado" (se mudaron con un retiro anterior que figuraba no hecho). Lista
+// liviana para el panel (también viene en `…/migration/suspects` → `memoryGaps`) y "ya lo miré": sale del contador de atención.
+// No mueve plata ni cambia la mudanza.
+app.get('/api/admin/platform/migration/gaps', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try { res.json({ success: true, memoryGaps: await plat.listWdGaps() }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/migrations/:userId/gap-ack', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const r = await plat.ackWdGap(String(req.params.userId), req.user.username);
+    if (!r.ok) return res.status(400).json({ error: r.error });
+    logger.warn(`[mudanza] ${req.user.username} marcó como mirada la mudanza de ${req.params.userId} (saldo menor al esperado)`);
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/migrations/:userId/residual', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = req.body || {};
+    const r = (typeof b.withdrawn === 'boolean')
+      ? await plat.resolveResidual(String(req.params.userId), { withdrawn: b.withdrawn, by: req.user.username }) // #201 residuo a medias
+      : (b.reference && b.amount)
+      ? await plat.retryResidualDeposit(String(req.params.userId), Number(b.amount), String(b.reference))
+      : await plat.moveOldResidual(String(req.params.userId), req.user.username);
+    if (!r.ok) return res.status(400).json(Object.assign({ error: r.error }, r));
+    res.json(Object.assign({ success: true }, r));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// #198: cerrar YA la cuenta vieja (clave al azar en JUGAYGANA) de un usuario mudado.
+app.post('/api/admin/platform/migrations/:userId/lock-old', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const r = await plat.lockOldAccount(String(req.params.userId), { force: true, by: req.user.username });
+    if (!r.ok) return res.status(400).json({ error: r.error });
+    logger.warn(`[mudanza] cuenta vieja cerrada a mano por ${req.user.username} (userId ${req.params.userId})`);
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+async function _giftFallbackInfo() { // #222
+  const g = await getGlobalBonusRollover({ fresh: true });
+  return { fallback: g.fallback || 'merge', mergeOffAt: g.mergeOffAt || null, mergeOffWhy: g.mergeOffWhy || null };
+}
+app.get('/api/admin/gift-rollover', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try { res.json(Object.assign({ success: true }, await getGiftRollover({ fresh: true }), await _giftFallbackInfo())); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/gift-rollover', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = (req.body && req.body.flows) || {};
+    const out = {};
+    for (const f of GIFT_ROLLOVER_FLOWS) {
+      const x = Math.round(Number(b[f.key]));
+      if (!bonusRollover.BONUS_ROLLOVER_OPTIONS.includes(x)) return res.status(400).json({ error: `Rollover inválido en "${f.label}"` });
+      out[f.key] = x;
+    }
+    await setConfig('giftRollover', Object.assign(out, { updatedBy: req.user.username, updatedAt: new Date() }));
+    // #222: qué hacer si el jugador ya tiene un bono activo (vive en Config['bonusRolloverGlobal'].fallback; se conserva el resto).
+    if (['merge', 'deposit', 'bonus0'].includes(req.body && req.body.fallback)) {
+      const rawG = (await getConfig('bonusRolloverGlobal', null).catch(() => null)) || {};
+      if (_giftFallbackFromCfg(rawG) !== req.body.fallback || rawG.mergeOffAt) {
+        const nextG = Object.assign({}, rawG, { enabled: rawG.enabled !== false, x: rawG.x != null ? rawG.x : bonusRollover.BONUS_ROLLOVER_DEFAULT.x, fallback: req.body.fallback, fallbackBy: req.user.username, fallbackAt: new Date() });
+        delete nextG.mergeOffAt; delete nextG.mergeOffWhy; // guardar a mano = el aviso de "se apagó sola" ya fue visto
+        await setConfig('bonusRolloverGlobal', nextG);
+        _grCache = null;
+        logger.info(`[gift-rollover] ${req.user.username}: jugador con bono activo → ${req.body.fallback === 'deposit' ? 'depósito con rollover (Carga)' : req.body.fallback === 'bonus0' ? 'bono sin rollover' : 'unificar bonos'}`);
+      }
+    }
+    logger.info(`[gift-rollover] ${req.user.username} guardó ${JSON.stringify(out)}`);
+    res.json(Object.assign({ success: true }, await getGiftRollover({ fresh: true }), await _giftFallbackInfo()));
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/admin/platform/rollover', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = req.body || {};
+    const x = Math.round(Number(b.x));
+    if (!bonusRollover.BONUS_ROLLOVER_OPTIONS.includes(x)) return res.status(400).json({ error: 'Rollover inválido' });
+    const prevG = (await getConfig('bonusRolloverGlobal', null).catch(() => null)) || {}; // #222: no pisar el modo `fallback` (ni su aviso)
+    await setConfig('bonusRolloverGlobal', Object.assign({}, prevG, { enabled: b.enabled !== false, x, updatedBy: req.user.username, updatedAt: new Date() }));
+    res.json({ success: true, rollover: await getGlobalBonusRollover({ fresh: true }) });
+  } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 // ============================================
@@ -7028,6 +7660,16 @@ app.post('/api/users/:id/sync-jugaygana', authMiddleware, adminMiddleware, async
       return res.status(404).json({ error: 'Usuario no encontrado' });
     }
     
+    // #129d (M1): un usuario que ya opera en jugaygana.io (o se está mudando) NO se "sincroniza" con la JUGAYGANA vieja. Hacerlo
+    // crearía/vincularía una cuenta en la vieja por NOMBRE y le guardaría ese id: a un nacido en jugaygana.io le pisa el
+    // `not_applicable` con el id de una cuenta AJENA (su reembolso sumaría lo jugado por otra persona) y a un mudado le reabre
+    // una cuenta que la mudanza cerró.
+    if (user.platform === 'partner' || user.platformMigrating === true) {
+      return res.status(400).json({ error: user.platform === 'partner'
+        ? 'Este usuario ya opera en jugaygana.io: no se sincroniza con la JUGAYGANA vieja.'
+        : 'La cuenta de este usuario se está mudando a jugaygana.io: no se puede sincronizar con la JUGAYGANA vieja ahora.' });
+    }
+
     const result = await jugaygana.syncUserToPlatform({
       username: user.username,
       password: 'asd123'
@@ -7791,7 +8433,16 @@ app.get('/api/refunds/status', authMiddleware, async (req, res) => {
     const userId = req.user.userId;
     const username = req.user.username;
 
-    const userInfo = await jugaygana.getUserInfoByName(username);
+    // #129 (#197): saldo desde la plataforma del usuario. Para quien sigue en JUGAYGANA (y no se está mudando) es la
+    // MISMA lectura de siempre de este repo (getUserInfoByName); un mudado / mudándose lo lee por la fachada.
+    let userInfo;
+    const _rsRoute = await plat.routeFor(username);
+    if (_rsRoute.provider === 'partner' || _rsRoute.migrating) {
+      const _rsBal = await plat.getUserBalance(username, { display: true });
+      userInfo = (_rsBal && _rsBal.success) ? { balance: _rsBal.balance } : null;
+    } else {
+      userInfo = await jugaygana.getUserInfoByName(username);
+    }
     const currentBalance = userInfo ? userInfo.balance : 0;
 
     // Rangos de fechas (zona horaria Argentina)
@@ -7818,12 +8469,12 @@ app.get('/api/refunds/status', authMiddleware, async (req, res) => {
     // NETWIN/GGR REAL por período (apostado − ganado), MISMA fuente que referidos.
     // El reembolso es sobre la PÉRDIDA REAL de juego, NO sobre cargas − retiros. Si la
     // plataforma no responde para un período, ese netLoss queda en 0 (no se preview de más).
-    const jgId = await resolveJugayganaUserId(userId, username);
+    const jgId = await _refundJgId(userId, username); // #129c: un nacido en jugaygana.io no se busca en la vieja
     const [dN, wN, mN, curN] = await Promise.all([
-      referralRevenueService.getUserNetwinForDateRange(username, jgId, dailyFrom, dailyTo, 'refund-daily'),
-      referralRevenueService.getUserNetwinForDateRange(username, jgId, weeklyFrom, weeklyTo, 'refund-weekly'),
-      referralRevenueService.getUserNetwinForDateRange(username, jgId, monthlyFrom, monthlyTo, 'refund-monthly'),
-      referralRevenueService.getUserNetwinForDateRange(username, jgId, curMonthFrom, curMonthTo, 'refund-tier')
+      plat.getUserNetwinForDateRange(username, jgId, dailyFrom, dailyTo, 'refund-daily'),
+      plat.getUserNetwinForDateRange(username, jgId, weeklyFrom, weeklyTo, 'refund-weekly'),
+      plat.getUserNetwinForDateRange(username, jgId, monthlyFrom, monthlyTo, 'refund-monthly'),
+      plat.getUserNetwinForDateRange(username, jgId, curMonthFrom, curMonthTo, 'refund-tier')
     ]);
     const dailyNetLoss = dN.success ? Math.max(0, Number(dN.totalGgr) || 0) : 0;
     const weeklyNetLoss = wN.success ? Math.max(0, Number(wN.totalGgr) || 0) : 0;
@@ -7943,9 +8594,9 @@ app.post('/api/refunds/claim/daily', authMiddleware, async (req, res) => {
 
       // Obtener jugayganaUserId para consultar NETWIN (misma fuente que referidos).
       // Si falta, se intenta completar automáticamente (backfill al vuelo).
-      const jugayganaUserId = await resolveJugayganaUserId(userId, username);
+      const jugayganaUserId = await _refundJgId(userId, username); // #129c: un nacido en jugaygana.io no se busca en la vieja
 
-      if (!jugayganaUserId) {
+      if (!jugayganaUserId && !(await _isPartnerUser(userId))) { // #129b: un jugador de jugaygana.io sin id de la vieja (nacido allá) se lee por la fachada sin id
         return res.json({
           success: false,
           message: 'Tu cuenta no está vinculada a la plataforma. Contacta al soporte.',
@@ -7958,7 +8609,7 @@ app.post('/api/refunds/claim/daily', authMiddleware, async (req, res) => {
       const toDate = new Date(toEpoch * 1000);
 
       // NETWIN/GGR REAL del período (apostado − ganado), misma fuente que referidos.
-      const netRes = await referralRevenueService.getUserNetwinForDateRange(username, jugayganaUserId, fromDate, toDate, 'refund-daily');
+      const netRes = await plat.getUserNetwinForDateRange(username, jugayganaUserId, fromDate, toDate, 'refund-daily');
       if (!netRes.success) {
         logger.warn(`[REFUND] daily — no se pudo leer NETWIN de ${username}: ${netRes.error || 's/detalle'}`);
         return res.json({ success: false, message: 'No pudimos calcular tu pérdida en este momento (la plataforma está demorada). Probá en unos minutos.', canClaim: true });
@@ -7981,7 +8632,7 @@ app.post('/api/refunds/claim/daily', authMiddleware, async (req, res) => {
       // muestra el status (ver refundTierRangeForPeriodStart).
       const tiers = await getRefundTiers();
       const tierRange = refundTierRangeForPeriodStart(dateStr);
-      const tierRes = await referralRevenueService.getUserNetwinForDateRange(
+      const tierRes = await plat.getUserNetwinForDateRange(
         username, jugayganaUserId,
         new Date(tierRange.fromEpoch * 1000), new Date(tierRange.toEpoch * 1000),
         'refund-tier'
@@ -8037,8 +8688,43 @@ app.post('/api/refunds/claim/daily', authMiddleware, async (req, res) => {
         throw e;
       }
 
-      const depositResult = await jugaygana.creditUserBalance(username, refundAmount, jugayganaUserId);
+      // #129 (#197/#205/#222): por la fachada, con reference ESTABLE (período + usuario), flujo de rollover 'refund' y
+      // descripción detallada (solo viaja a jugaygana.io). El crédito va en su propio try: si TIRA (la fachada no pudo
+      // leer la ruta del usuario: no se envió nada) hay que soltar la reserva antes de salir.
+      let depositResult;
+      try {
+        depositResult = await plat.creditUserBalance(username, refundAmount, jugayganaUserId, { reference: `vip-rf-${_refundPeriodKey}-${userId}`, description: `REEMBOLSO diario del ${dateStr} — regalo automático de la sala por lo perdido ese día`, rolloverFlow: 'refund' });
+      } catch (creditErr) {
+        // #129f (N2), mismo criterio que el fueguito (#129e F1): la reserva se libera SOLO si la fachada marcó la excepción
+        // `platformNotSent` (falló el ruteo: no salió nada hacia ninguna plataforma). Cualquier otra excepción pudo ocurrir con
+        // el envío hecho ⇒ AMBIGUO: reserva conservada + `verifyPending` + alerta (rama de abajo). Nota: el
+        // `jugaygana.creditUserBalance` de la vieja no tira después de enviar (sus envíos van dentro de su propio try); solo
+        // puede tirar ANTES (sesión / búsqueda del usuario). Igual se trata como ambiguo: es el lado seguro y no depende de eso.
+        if (creditErr && creditErr.platformNotSent === true) {
+          await RefundClaim.deleteOne({ id: _refundClaimId }).catch(() => {});
+          logger.error(`[REFUND] daily — no se pudo rutear el crédito de ${username} (no se envió nada), reserva liberada: ${creditErr.message}`);
+          return res.json({
+            success: false,
+            message: 'No pudimos acreditar el reembolso en este momento. Probá de nuevo en unos minutos.',
+            canClaim: true
+          });
+        }
+        logger.error(`[REFUND] daily — excepción al acreditar a ${username} con envío posible, la reserva NO se libera: ${creditErr && creditErr.message}`);
+        depositResult = { success: false, ambiguous: true, thrown: true, error: `excepción durante la acreditación (${String((creditErr && creditErr.message) || creditErr).slice(0, 200)}). Puede haber entrado o no: verificar antes de repetir.` };
+      }
 
+      if (!depositResult.success && depositResult.ambiguous) {
+        // #129 (#151 del gemelo) AMBIGUO: la plataforma no confirmó. NO se libera la reserva (si se liberara, el cliente
+        // reclamaría de nuevo y podría cobrar doble). Queda marcada para verificación humana. (En la JUGAYGANA vieja de este
+        // repo `creditUserBalance` no devuelve `ambiguous`: esta rama es de los usuarios ya mudados a jugaygana.io.)
+        await RefundClaim.updateOne({ id: _refundClaimId }, { $set: { transactionId: 'VERIFICAR', verifyPending: true } }).catch(() => {});
+        await _alertMoneyAmbiguous('Reembolso', userId, username, refundAmount, depositResult.error);
+        return res.json({
+          success: false,
+          message: 'Tu reembolso quedó en verificación (la plataforma no confirmó la acreditación). Un agente lo va a revisar; no hace falta que vuelvas a reclamarlo.',
+          canClaim: false
+        });
+      }
       if (!depositResult.success) {
         // No se pudo acreditar → liberar la reserva para permitir reintentar.
         await RefundClaim.deleteOne({ id: _refundClaimId }).catch(() => {});
@@ -8061,6 +8747,7 @@ app.post('/api/refunds/claim/daily', authMiddleware, async (req, res) => {
         username,
         description: `Reembolso diario (${dateStr})`,
         transactionId: _refundTxId,
+        ..._giftMeta(depositResult), // #129 (#222)
         timestamp: new Date()
       });
 
@@ -8077,7 +8764,7 @@ app.post('/api/refunds/claim/daily', authMiddleware, async (req, res) => {
 
       res.json({
         success: true,
-        message: `¡Reembolso diario de $${refundAmount} acreditado! (Rango ${tier.emoji} ${tier.label} — ${dailyPct}%)`,
+        message: `¡Reembolso diario de $${refundAmount} acreditado! (Rango ${tier.emoji} ${tier.label} — ${dailyPct}%)${_rollNote(depositResult)}`,
         amount: refundAmount,
         percentage: dailyPct,
         tier: tier.key,
@@ -8122,9 +8809,9 @@ app.post('/api/refunds/claim/weekly', authMiddleware, async (req, res) => {
       
       // Obtener jugayganaUserId para consultar NETWIN (misma fuente que referidos).
       // Si falta, se intenta completar automáticamente (backfill al vuelo).
-      const jugayganaUserId = await resolveJugayganaUserId(userId, username);
+      const jugayganaUserId = await _refundJgId(userId, username); // #129c: un nacido en jugaygana.io no se busca en la vieja
       
-      if (!jugayganaUserId) {
+      if (!jugayganaUserId && !(await _isPartnerUser(userId))) { // #129b: un jugador de jugaygana.io sin id de la vieja (nacido allá) se lee por la fachada sin id
         return res.json({
           success: false,
           message: 'Tu cuenta no está vinculada a la plataforma. Contacta al soporte.',
@@ -8137,7 +8824,7 @@ app.post('/api/refunds/claim/weekly', authMiddleware, async (req, res) => {
       const toDate = new Date(toEpoch * 1000);
 
       // NETWIN/GGR REAL del período (apostado − ganado), misma fuente que referidos.
-      const netRes = await referralRevenueService.getUserNetwinForDateRange(username, jugayganaUserId, fromDate, toDate, 'refund-weekly');
+      const netRes = await plat.getUserNetwinForDateRange(username, jugayganaUserId, fromDate, toDate, 'refund-weekly');
       if (!netRes.success) {
         logger.warn(`[REFUND] weekly — no se pudo leer NETWIN de ${username}: ${netRes.error || 's/detalle'}`);
         return res.json({ success: false, message: 'No pudimos calcular tu pérdida en este momento (la plataforma está demorada). Probá en unos minutos.', canClaim: true });
@@ -8166,7 +8853,7 @@ app.post('/api/refunds/claim/weekly', authMiddleware, async (req, res) => {
       // Misma regla que muestra el status (helper compartido con el diario).
       const tiers = await getRefundTiers();
       const tierRange = refundTierRangeForPeriodStart(fromDateStr);
-      const tierRes = await referralRevenueService.getUserNetwinForDateRange(
+      const tierRes = await plat.getUserNetwinForDateRange(
         username, jugayganaUserId,
         new Date(tierRange.fromEpoch * 1000), new Date(tierRange.toEpoch * 1000),
         'refund-tier'
@@ -8211,14 +8898,48 @@ app.post('/api/refunds/claim/weekly', authMiddleware, async (req, res) => {
         throw e;
       }
 
-      const depositResult = await jugaygana.creditUserBalance(username, refundAmount, jugayganaUserId);
+      // #129d (B5): crédito en su propio try, igual que el diario: si TIRA (la fachada no pudo leer la ruta del usuario: no se
+      // envió nada) se suelta la reserva antes de salir; si no, el cliente quedaba con "ya reclamaste" sin haber cobrado.
+      let depositResult;
+      try {
+        depositResult = await plat.creditUserBalance(username, refundAmount, jugayganaUserId, { reference: `vip-rf-${_refundPeriodKey}-${userId}`, description: `REEMBOLSO semanal del ${fromDateStr} al ${toDateStr} — regalo automático de la sala por lo perdido esa semana`, rolloverFlow: 'refund' }); // #129 (#197/#205/#222)
+      } catch (creditErr) {
+        // #129f (N2), mismo criterio que el fueguito (#129e F1): la reserva se libera SOLO si la fachada marcó la excepción
+        // `platformNotSent` (falló el ruteo: no salió nada hacia ninguna plataforma). Cualquier otra excepción pudo ocurrir con
+        // el envío hecho ⇒ AMBIGUO: reserva conservada + `verifyPending` + alerta (rama de abajo). Nota: el
+        // `jugaygana.creditUserBalance` de la vieja no tira después de enviar (sus envíos van dentro de su propio try); solo
+        // puede tirar ANTES (sesión / búsqueda del usuario). Igual se trata como ambiguo: es el lado seguro y no depende de eso.
+        if (creditErr && creditErr.platformNotSent === true) {
+          await RefundClaim.deleteOne({ id: _refundClaimId }).catch(() => {});
+          logger.error(`[REFUND] weekly — no se pudo rutear el crédito de ${username} (no se envió nada), reserva liberada: ${creditErr.message}`);
+          return res.json({
+            success: false,
+            message: 'No pudimos acreditar el reembolso en este momento. Probá de nuevo en unos minutos.',
+            canClaim: true
+          });
+        }
+        logger.error(`[REFUND] weekly — excepción al acreditar a ${username} con envío posible, la reserva NO se libera: ${creditErr && creditErr.message}`);
+        depositResult = { success: false, ambiguous: true, thrown: true, error: `excepción durante la acreditación (${String((creditErr && creditErr.message) || creditErr).slice(0, 200)}). Puede haber entrado o no: verificar antes de repetir.` };
+      }
 
+      if (!depositResult.success && depositResult.ambiguous) {
+        // #129 (#151 del gemelo) AMBIGUO: la plataforma no confirmó. NO se libera la reserva (si se liberara, el cliente
+        // reclamaría de nuevo y podría cobrar doble). Queda marcada para verificación humana. (En la JUGAYGANA vieja de este
+        // repo `creditUserBalance` no devuelve `ambiguous`: esta rama es de los usuarios ya mudados a jugaygana.io.)
+        await RefundClaim.updateOne({ id: _refundClaimId }, { $set: { transactionId: 'VERIFICAR', verifyPending: true } }).catch(() => {});
+        await _alertMoneyAmbiguous('Reembolso', userId, username, refundAmount, depositResult.error);
+        return res.json({
+          success: false,
+          message: 'Tu reembolso quedó en verificación (la plataforma no confirmó la acreditación). Un agente lo va a revisar; no hace falta que vuelvas a reclamarlo.',
+          canClaim: false
+        });
+      }
       if (!depositResult.success) {
         // No se pudo acreditar → liberar la reserva para permitir reintentar.
         await RefundClaim.deleteOne({ id: _refundClaimId }).catch(() => {});
         return res.json({
           success: false,
-          message: 'Error al acreditar el reembolso: ' + depositResult.error,
+          message: 'Error al acreditar el reembolso: ' + jugaygana.errToString(depositResult.error),
           canClaim: true
         });
       }
@@ -8235,6 +8956,7 @@ app.post('/api/refunds/claim/weekly', authMiddleware, async (req, res) => {
         username,
         description: `Reembolso semanal (${fromDateStr} a ${toDateStr})`,
         transactionId: _refundTxId,
+        ..._giftMeta(depositResult), // #129 (#222)
         timestamp: new Date()
       });
 
@@ -8251,7 +8973,7 @@ app.post('/api/refunds/claim/weekly', authMiddleware, async (req, res) => {
 
       res.json({
         success: true,
-        message: `¡Reembolso semanal de $${refundAmount} acreditado! (Rango ${tier.emoji} ${tier.label} — ${weeklyPct}%)`,
+        message: `¡Reembolso semanal de $${refundAmount} acreditado! (Rango ${tier.emoji} ${tier.label} — ${weeklyPct}%)${_rollNote(depositResult)}`,
         amount: refundAmount,
         percentage: weeklyPct,
         tier: tier.key,
@@ -8296,9 +9018,9 @@ app.post('/api/refunds/claim/monthly', authMiddleware, async (req, res) => {
       
       // Obtener jugayganaUserId para consultar NETWIN (misma fuente que referidos).
       // Si falta, se intenta completar automáticamente (backfill al vuelo).
-      const jugayganaUserId = await resolveJugayganaUserId(userId, username);
+      const jugayganaUserId = await _refundJgId(userId, username); // #129c: un nacido en jugaygana.io no se busca en la vieja
       
-      if (!jugayganaUserId) {
+      if (!jugayganaUserId && !(await _isPartnerUser(userId))) { // #129b: un jugador de jugaygana.io sin id de la vieja (nacido allá) se lee por la fachada sin id
         return res.json({
           success: false,
           message: 'Tu cuenta no está vinculada a la plataforma. Contacta al soporte.',
@@ -8311,7 +9033,7 @@ app.post('/api/refunds/claim/monthly', authMiddleware, async (req, res) => {
       const toDate = new Date(toEpoch * 1000);
 
       // NETWIN/GGR REAL del período (apostado − ganado), misma fuente que referidos.
-      const netRes = await referralRevenueService.getUserNetwinForDateRange(username, jugayganaUserId, fromDate, toDate, 'refund-monthly');
+      const netRes = await plat.getUserNetwinForDateRange(username, jugayganaUserId, fromDate, toDate, 'refund-monthly');
       if (!netRes.success) {
         logger.warn(`[REFUND] monthly — no se pudo leer NETWIN de ${username}: ${netRes.error || 's/detalle'}`);
         return res.json({ success: false, message: 'No pudimos calcular tu pérdida en este momento (la plataforma está demorada). Probá en unos minutos.', canClaim: true });
@@ -8368,14 +9090,47 @@ app.post('/api/refunds/claim/monthly', authMiddleware, async (req, res) => {
         throw e;
       }
 
-      const depositResult = await jugaygana.creditUserBalance(username, refundAmount, jugayganaUserId);
+      // #129d (B5): crédito en su propio try, igual que el diario (ver el semanal).
+      let depositResult;
+      try {
+        depositResult = await plat.creditUserBalance(username, refundAmount, jugayganaUserId, { reference: `vip-rf-${_refundPeriodKey}-${userId}`, description: `REEMBOLSO mensual del ${fromDateStr} al ${toDateStr} — regalo automático de la sala por lo perdido ese mes`, rolloverFlow: 'refund' }); // #129 (#197/#205/#222)
+      } catch (creditErr) {
+        // #129f (N2), mismo criterio que el fueguito (#129e F1): la reserva se libera SOLO si la fachada marcó la excepción
+        // `platformNotSent` (falló el ruteo: no salió nada hacia ninguna plataforma). Cualquier otra excepción pudo ocurrir con
+        // el envío hecho ⇒ AMBIGUO: reserva conservada + `verifyPending` + alerta (rama de abajo). Nota: el
+        // `jugaygana.creditUserBalance` de la vieja no tira después de enviar (sus envíos van dentro de su propio try); solo
+        // puede tirar ANTES (sesión / búsqueda del usuario). Igual se trata como ambiguo: es el lado seguro y no depende de eso.
+        if (creditErr && creditErr.platformNotSent === true) {
+          await RefundClaim.deleteOne({ id: _refundClaimId }).catch(() => {});
+          logger.error(`[REFUND] monthly — no se pudo rutear el crédito de ${username} (no se envió nada), reserva liberada: ${creditErr.message}`);
+          return res.json({
+            success: false,
+            message: 'No pudimos acreditar el reembolso en este momento. Probá de nuevo en unos minutos.',
+            canClaim: true
+          });
+        }
+        logger.error(`[REFUND] monthly — excepción al acreditar a ${username} con envío posible, la reserva NO se libera: ${creditErr && creditErr.message}`);
+        depositResult = { success: false, ambiguous: true, thrown: true, error: `excepción durante la acreditación (${String((creditErr && creditErr.message) || creditErr).slice(0, 200)}). Puede haber entrado o no: verificar antes de repetir.` };
+      }
 
+      if (!depositResult.success && depositResult.ambiguous) {
+        // #129 (#151 del gemelo) AMBIGUO: la plataforma no confirmó. NO se libera la reserva (si se liberara, el cliente
+        // reclamaría de nuevo y podría cobrar doble). Queda marcada para verificación humana. (En la JUGAYGANA vieja de este
+        // repo `creditUserBalance` no devuelve `ambiguous`: esta rama es de los usuarios ya mudados a jugaygana.io.)
+        await RefundClaim.updateOne({ id: _refundClaimId }, { $set: { transactionId: 'VERIFICAR', verifyPending: true } }).catch(() => {});
+        await _alertMoneyAmbiguous('Reembolso', userId, username, refundAmount, depositResult.error);
+        return res.json({
+          success: false,
+          message: 'Tu reembolso quedó en verificación (la plataforma no confirmó la acreditación). Un agente lo va a revisar; no hace falta que vuelvas a reclamarlo.',
+          canClaim: false
+        });
+      }
       if (!depositResult.success) {
         // No se pudo acreditar → liberar la reserva para permitir reintentar.
         await RefundClaim.deleteOne({ id: _refundClaimId }).catch(() => {});
         return res.json({
           success: false,
-          message: 'Error al acreditar el reembolso: ' + depositResult.error,
+          message: 'Error al acreditar el reembolso: ' + jugaygana.errToString(depositResult.error),
           canClaim: true
         });
       }
@@ -8392,6 +9147,7 @@ app.post('/api/refunds/claim/monthly', authMiddleware, async (req, res) => {
         username,
         description: `Reembolso mensual (${fromDateStr} a ${toDateStr})`,
         transactionId: _refundTxId,
+        ..._giftMeta(depositResult), // #129 (#222)
         timestamp: new Date()
       });
 
@@ -8408,7 +9164,7 @@ app.post('/api/refunds/claim/monthly', authMiddleware, async (req, res) => {
 
       res.json({
         success: true,
-        message: `¡Reembolso mensual de $${refundAmount} acreditado! (Rango ${tier.emoji} ${tier.label} — ${monthlyPct}%)`,
+        message: `¡Reembolso mensual de $${refundAmount} acreditado! (Rango ${tier.emoji} ${tier.label} — ${monthlyPct}%)${_rollNote(depositResult)}`,
         amount: refundAmount,
         percentage: monthlyPct,
         tier: tier.key,
@@ -8544,7 +9300,7 @@ app.post('/api/admin/refund-tiers', authMiddleware, adminMiddleware, async (req,
 app.get('/api/balance', authMiddleware, async (req, res) => {
   try {
     const username = req.user.username;
-    const result = await jugayganaMovements.getUserBalance(username);
+    const result = await plat.getUserBalance(username); // #129 (#197)
     
     if (result.success) {
       res.json({
@@ -8563,7 +9319,7 @@ app.get('/api/balance', authMiddleware, async (req, res) => {
 app.get('/api/balance/live', authMiddleware, async (req, res) => {
   try {
     const username = req.user.username;
-    const result = await jugayganaMovements.getUserBalance(username);
+    const result = await plat.getUserBalance(username); // #129 (#197)
     
     if (result.success) {
       await User.updateOne(
@@ -8590,7 +9346,7 @@ app.get('/api/movements', authMiddleware, async (req, res) => {
     const username = req.user.username;
     const { startDate, endDate, page = 1 } = req.query;
     
-    const result = await jugayganaMovements.getUserMovements(username, {
+    const result = await plat.getUserMovements(username, { // #129 (#197)
       startDate,
       endDate,
       page: parseInt(page),
@@ -8614,12 +9370,21 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
     let _loteClaim = null; // #103: % de lote aplicado solo en esta carga (null = no hubo)
     let _rouletteClaim = null; // #113: % de la ruleta diaria aplicado en esta carga (null = no hubo)
     let _rouletteBusy = false; // #113: el % de la ruleta sigue confirmándose en segundo plano
+    // #129d (B1): un bono automático de esta carga quedó AMBIGUO (pudo haber entrado) ⇒ no se intenta el siguiente de la cascada
+    // (una carga = como mucho UN bono automático). Igual que `blockOthers` en la carga por banco. Valor: cuál fue.
+    let _autoBonusAmbiguous = null;
+    let _pfName = 'JUGAYGANA'; // #129d (B9): nombre de la plataforma del cliente para los textos (se fija con la carga ya acreditada)
     let _storyClaim = null; // #117: bono de HISTORIA aplicado en esta carga (null = no hubo)
     let _storyBusy = false; // #117: el bono de historia sigue confirmándose en segundo plano
     let _generalClaim = null; // #127: BONO GENERAL de carga aplicado en esta carga (null = no hubo)
     let _generalBusy = false; // #127: el bono general sigue confirmándose en segundo plano
     let _gbReplacedAgent = 0; // #127: bonus que había tipeado el cajero y que el general (mayor) reemplazó
     let _generalStatus = null; // #127: 'applied' | 'ambiguous' | 'failed' (null = no se intentó o sigue en segundo plano)
+    // #129c: id LOCAL de esta carga, generado antes de mover plata (igual que el gemelo). Es el `id` de su Transaction y la
+    // base de la reference de los bonos automáticos de ESTA carga en jugaygana.io (`vip-genbono-` / `vip-rpct-` / `vip-story-<id>`):
+    // así el bono queda atado a su carga (antes la reference era al azar, `vip-gift-…`). Un id nuevo por request: no deduplica
+    // entre dos cargas distintas. En la JUGAYGANA vieja la reference no viaja: ahí no cambia nada.
+    const _depositTxId = uuidv4();
     
     // Buscar usuario por ID o username
     let user;
@@ -8644,7 +9409,14 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
     const _gbPlan = await _generalBonusPlan(user, parseFloat(amount), { origin: 'manual', agentBonus: parseFloat(bonus) || 0 });
     const _gbWin = !!(_gbPlan && _gbPlan.win);
 
-    const result = await jugaygana.depositToUser(user.username, parseFloat(amount), description, user.jugayganaUserId || null);
+    const result = await plat.depositToUser(user.username, parseFloat(amount), description, user.jugayganaUserId || null); // #129 (#197): a la plataforma de ESE usuario (y si le toca mudarse, se muda antes)
+
+    if (!result.success && result.ambiguous) {
+      // #129 (#151 del gemelo): la carga puede haber entrado. El agente NO debe repetirla sin mirar el saldo.
+      // (En la JUGAYGANA vieja de este repo `depositToUser` no devuelve `ambiguous`: esta rama es de los usuarios ya mudados.)
+      await _alertMoneyAmbiguous('Carga manual', user.id, user.username, amount, result.error);
+      return res.status(502).json({ error: `⚠️ La plataforma no confirmó la carga de $${Number(amount).toLocaleString('es-AR')} y no se pudo verificar por saldo. NO la repitas todavía: mirá el saldo/historial del cliente en la plataforma y cargá de nuevo solo si NO entró.`, ambiguous: true });
+    }
 
     if (result.success) {
       // SLA: atender al cliente con una carga cuenta como respuesta (resuelve el reloj).
@@ -8657,6 +9429,8 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       let bonusRequested = parseFloat(bonus) > 0;
       let bonusJgResult = null;
       let bonusActuallyApplied = false;
+      // #129d (B9): la carga ya entró (y pudo haber MUDADO al cliente): los textos de acá abajo nombran SU plataforma.
+      try { if (await _isPartnerUser(user.id)) _pfName = 'jugaygana.io'; } catch (_) {}
       // #127: el bono general es MAYOR que el bonus que tipeó el cajero ⇒ va el general EN LUGAR del del cajero (nunca los dos).
       if (_gbWin && bonusRequested) {
         _gbReplacedAgent = parseFloat(bonus);
@@ -8670,17 +9444,22 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
         // ShowUsers (causa documentada de fallas por paginación / scoping de
         // sub-agentes). Si el usuario no tiene jugayganaUserId persistido
         // (legacy), creditUserBalance cae al lookup tradicional.
-        bonusJgResult = await jugaygana.creditUserBalance(
+        bonusJgResult = await plat.creditUserBalance(
           user.username,
           parseFloat(bonus),
-          user.jugayganaUserId || null
+          user.jugayganaUserId || null,
+          { rolloverFlow: 'bonoManual', description: `BONO de la carga — bonificación que el agente ${(req.user && req.user.username) || '?'} sumó a la carga de $${amount}` } // #129 (#205 · #222 descripción detallada)
         );
         bonusActuallyApplied = !!(bonusJgResult && bonusJgResult.success);
+        if (!bonusActuallyApplied && bonusJgResult && bonusJgResult.ambiguous) {
+          // #129 (#151 / #224b del gemelo): el bono pudo haber entrado ⇒ NO se reintenta, se verifica a mano.
+          await _alertMoneyAmbiguous('Bono de la carga manual', user.id, user.username, parseFloat(bonus), bonusJgResult.error);
+        }
         if (!bonusActuallyApplied) {
           logger.error(
             `[deposit] BONUS FALLÓ user=${user.username} jgId=${user.jugayganaUserId || 'null'} ` +
             `amount=$${amount} bonus=$${bonus} agent=${req.user?.username || '?'} ` +
-            `error=${bonusJgResult?.error || 'sin detalle'}`
+            `error=${jugaygana.errToString(bonusJgResult?.error || 'sin detalle')}`
           );
         }
       }
@@ -8715,7 +9494,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       // cliente). Fallo limpio o ambiguo ⇒ NO se cae a la cascada (los otros bonos siguen vivos; ambiguo = alerta 🛑, sin reintento).
       if (_gbWin) {
         try {
-          const _gCtx = { user, amount: parseFloat(amount), plan: _gbPlan, origin: 'manual', admin: { id: req.user.userId, username: req.user.username, role: req.user.role } };
+          const _gCtx = { user, amount: parseFloat(amount), plan: _gbPlan, origin: 'manual', depositTxId: _depositTxId, admin: { id: req.user.userId, username: req.user.username, role: req.user.role } };
           const _gP = _applyGeneralBonusOnDeposit(_gCtx);
           const _GPENDING = {};
           const _gRes = await Promise.race([_gP, new Promise(r => setTimeout(() => r(_GPENDING), LOTE_MANUAL_WAIT_MS))]);
@@ -8724,10 +9503,12 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
             _gP.then(async (late) => {
               if (!late || !late.applied) return;
               try {
-                const content = await renderSystemCommand('/sys_general_bonus_late',
+                const _lNote = _rollNote(late.credit); // #129b
+                let content = await renderSystemCommand('/sys_general_bonus_late',
                   '🎉 ¡Listo! Se acreditó tu BONO GENERAL de carga: +{pct}% extra (${bonus}) sobre tu carga.',
-                  { pct: late.pct, bonus: Number(late.amount).toLocaleString('es-AR') });
+                  { pct: late.pct, bonus: Number(late.amount).toLocaleString('es-AR'), rollover: _lNote });
                 if (!content) return;
+                if (_lNote && !content.includes(_lNote.trim().slice(0, 30))) content += _lNote;
                 const msg = await Message.create({
                   id: uuidv4(), senderId: 'admin', senderUsername: 'Sistema', senderRole: 'admin',
                   receiverId: user.id, receiverRole: 'user', content, type: 'system', timestamp: new Date(), read: false
@@ -8739,7 +9520,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
               } catch (msgErr) { logger.warn(`[bono-general] aviso tardío al cliente falló (${user.username}): ${msgErr.message}`); }
             }).catch((e) => logger.error(`[deposit] cierre tardío del bono general falló user=${user.username}: ${e.message}`));
             await _emitAdminOnlyChatNote(user.id, user.username,
-              `⏳ El BONO GENERAL de carga todavía se está confirmando en JUGAYGANA (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado va a aparecer en una nota en este chat.`);
+              `⏳ El BONO GENERAL de carga todavía se está confirmando en ${_pfName} (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado va a aparecer en una nota en este chat.`);
             logger.warn(`[deposit] bono general sigue en segundo plano user=${user.username} amount=$${amount}`);
           } else if (_gRes) {
             _generalStatus = _gRes.status || null;
@@ -8759,17 +9540,21 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       }
       // Notas internas del plan del bono general, con la carga YA acreditada (#268/#270 de la fuente).
       if (_gbPlan && _gbPlan.skippedNote) _emitAdminOnlyChatNote(user.id, user.username, _gbPlan.skippedNote).catch(() => {});
+      if (_gbPlan && _gbPlan.belowMinNote) _emitAdminOnlyChatNote(user.id, user.username, _gbPlan.belowMinNote).catch(() => {}); // #129b
       if (_gbPlan && _gbPlan.uncheckedNote && (_generalClaim || _generalBusy)) _emitAdminOnlyChatNote(user.id, user.username, _gbPlan.uncheckedNote).catch(() => {});
+      if (_gbPlan && _gbPlan.clipNote && (_generalClaim || _generalBusy)) _emitAdminOnlyChatNote(user.id, user.username, _gbPlan.clipNote).catch(() => {}); // #129b
 
       if (!bonusRequested && !_gbWin) {
         try {
-          const _rCtx = { user, amount: parseFloat(amount), origin: 'manual', admin: { id: req.user.userId, username: req.user.username, role: req.user.role } };
+          const _rCtx = { user, amount: parseFloat(amount), origin: 'manual', depositTxId: _depositTxId, admin: { id: req.user.userId, username: req.user.username, role: req.user.role } };
           const _rP = _applyDailyRoulettePctOnDeposit(_rCtx);
           const _RPENDING = {};
           const _rRes = await Promise.race([_rP, new Promise(r => setTimeout(() => r(_RPENDING), LOTE_MANUAL_WAIT_MS))]);
           if (_rRes === _RPENDING) {
             _rouletteBusy = true;
             _rP.then(async (late) => {
+              // #129d (B1 / B6): terminó AMBIGUO en segundo plano ⇒ rastro durable en la carga (la alerta ya la mandó el propio flujo).
+              if (late && late.status === 'ambiguous') { _autoBonusAmbiguous = _autoBonusAmbiguous || 'roulette'; Transaction.updateOne({ id: _depositTxId, metadata: { $type: 'object' } }, { $set: { 'metadata.autoBonusAmbiguous': 'roulette' } }).catch(() => {}); }
               if (!late || !late.applied) return;
               try {
                 const content = `🎰 ¡Listo! Se acreditó tu premio de la ruleta diaria: +${late.pct}% extra ($${Number(late.amount).toLocaleString('es-AR')}) sobre tu carga.`;
@@ -8784,12 +9569,14 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
               } catch (msgErr) { logger.warn(`[ROULETTE] aviso tardío al cliente falló (${user.username}): ${msgErr.message}`); }
             }).catch((e) => logger.error(`[deposit] cierre tardío del % de ruleta falló user=${user.username}: ${e.message}`));
             await _emitAdminOnlyChatNote(user.id, user.username,
-              `⏳ El % de la RULETA DIARIA todavía se está confirmando en JUGAYGANA (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado va a aparecer en una nota en este chat.`);
+              `⏳ El % de la RULETA DIARIA todavía se está confirmando en ${_pfName} (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado va a aparecer en una nota en este chat.`);
             logger.warn(`[deposit] % de ruleta sigue en segundo plano user=${user.username} amount=$${amount}`);
           } else if (_rRes && _rRes.applied) {
             _rouletteClaim = _rRes;
             bonus = String(_rRes.amount); bonusRequested = true; bonusActuallyApplied = true;
             bonusJgResult = { success: true, data: { transfer_id: _rRes.txId } };
+          } else if (_rRes && _rRes.status === 'ambiguous') {
+            _autoBonusAmbiguous = 'roulette'; // #129d (B1): puede haber entrado: no sumar otro bono
           }
         } catch (rouErr) {
           logger.error(`[deposit] hook del % de ruleta falló user=${user.username}: ${rouErr.message}`);
@@ -8800,15 +9587,17 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       // ruleta y antes del lote — una carga = como mucho UN bono automático. Mismo contrato que la ruleta: reserva atómica
       // → crédito VERIFICADO → la request espera como mucho LOTE_MANUAL_WAIT_MS y, si JUGAYGANA está lenta, se cierra en
       // segundo plano (nota interna + aviso aparte al cliente).
-      if (!bonusRequested && !_gbWin && !_rouletteBusy) {
+      if (!bonusRequested && !_gbWin && !_rouletteBusy && !_autoBonusAmbiguous) {
         try {
-          const _sCtx = { user, amount: parseFloat(amount), origin: 'manual', admin: { id: req.user.userId, username: req.user.username, role: req.user.role } };
+          const _sCtx = { user, amount: parseFloat(amount), origin: 'manual', depositTxId: _depositTxId, admin: { id: req.user.userId, username: req.user.username, role: req.user.role } };
           const _sP = _applyStoryBonusOnDeposit(_sCtx);
           const _SPENDING = {};
           const _sRes = await Promise.race([_sP, new Promise(r => setTimeout(() => r(_SPENDING), LOTE_MANUAL_WAIT_MS))]);
           if (_sRes === _SPENDING) {
             _storyBusy = true;
             _sP.then(async (late) => {
+              // #129d (B1 / B6): terminó AMBIGUO en segundo plano ⇒ rastro durable en la carga (la alerta ya la mandó el propio flujo).
+              if (late && late.status === 'ambiguous') { _autoBonusAmbiguous = _autoBonusAmbiguous || 'story'; Transaction.updateOne({ id: _depositTxId, metadata: { $type: 'object' } }, { $set: { 'metadata.autoBonusAmbiguous': 'story' } }).catch(() => {}); }
               if (!late || !late.applied) return;
               try {
                 const content = `📽️ ¡Listo! Se acreditó el regalo de la historia: +${late.pct}% extra ($${Number(late.amount).toLocaleString('es-AR')}) sobre tu carga.`;
@@ -8823,19 +9612,21 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
               } catch (msgErr) { logger.warn(`[stories] aviso tardío al cliente falló (${user.username}): ${msgErr.message}`); }
             }).catch((e) => logger.error(`[deposit] cierre tardío del bono de historia falló user=${user.username}: ${e.message}`));
             await _emitAdminOnlyChatNote(user.id, user.username,
-              `⏳ El bono de la HISTORIA todavía se está confirmando en JUGAYGANA (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado va a aparecer en una nota en este chat.`);
+              `⏳ El bono de la HISTORIA todavía se está confirmando en ${_pfName} (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado va a aparecer en una nota en este chat.`);
             logger.warn(`[deposit] bono de historia sigue en segundo plano user=${user.username} amount=$${amount}`);
           } else if (_sRes && _sRes.applied) {
             _storyClaim = _sRes;
             bonus = String(_sRes.amount); bonusRequested = true; bonusActuallyApplied = true;
             bonusJgResult = { success: true, data: { transfer_id: _sRes.txId } };
+          } else if (_sRes && _sRes.status === 'ambiguous') {
+            _autoBonusAmbiguous = 'story'; // #129d (B1): puede haber entrado: no sumar otro bono
           }
         } catch (stErr) {
           logger.error(`[deposit] hook del bono de historia falló user=${user.username}: ${stErr.message}`);
         }
       }
 
-      if (!bonusRequested && !_gbWin && !_rouletteBusy && !_storyBusy) {
+      if (!bonusRequested && !_gbWin && !_rouletteBusy && !_storyBusy && !_autoBonusAmbiguous) {
         try {
           const _lc = await claimAutoPromoPercent(user, req.user.username || 'agente');
           if (_lc.claimed) {
@@ -8850,7 +9641,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
             } else {
               await new Promise(r => setTimeout(r, 700));
               // Una excepción acá = no se sabe si salió → se trata como AMBIGUO (no se libera).
-              const _creditP = jugaygana.creditUserBalanceVerified(user.username, _loteAmt, user.jugayganaUserId || null)
+              const _creditP = plat.creditUserBalanceVerified(user.username, _loteAmt, user.jugayganaUserId || null, { rolloverFlow: 'bonoAuto', rolloverX: _lc.rolloverX, description: `BONO automático de la carga — +${_lc.pct}% del lote con regalo "${String(_lc.label || '').slice(0, 80)}" (carga manual)` }) // #129 (#205 · #222)
                 .catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
               const _PENDING = {};
               const _lcRes = await Promise.race([_creditP, new Promise(r => setTimeout(() => r(_PENDING), LOTE_MANUAL_WAIT_MS))]);
@@ -8858,7 +9649,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
                 _creditP.then((late) => _finishLoteBonusCredit(_loteCtx, late, { late: true }))
                   .catch((e) => logger.error(`[deposit] cierre tardío del bono de lote falló user=${user.username}: ${e.message}`));
                 await _emitAdminOnlyChatNote(user.id, user.username,
-                  `⏳ El bono de LOTE automático (+${_lc.pct}%) todavía se está confirmando en JUGAYGANA (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado del bono va a aparecer en una nota en este chat.`);
+                  `⏳ El bono de LOTE automático (+${_lc.pct}%) todavía se está confirmando en ${_pfName} (la plataforma está lenta). La CARGA de $${parseFloat(amount).toLocaleString('es-AR')} YA quedó acreditada: NO la repitas. El resultado del bono va a aparecer en una nota en este chat.`);
                 logger.warn(`[deposit] bono de lote auto sigue en segundo plano user=${user.username} amount=$${amount} bono=$${_loteAmt}`);
               } else if ((await _finishLoteBonusCredit(_loteCtx, _lcRes)) === 'applied') {
                 _loteClaim = _lc;
@@ -8926,7 +9717,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       // histórico donde un fallo transitorio post-depósito hacía que el server
       // mandara "Tu nuevo saldo es $0" engañoso (el depósito SÍ se aplicó pero
       // getUserBalance falló y defaulteábamos a 0).
-      const balanceResult = await jugayganaMovements.getUserBalanceWithRetry(user.username);
+      const balanceResult = await plat.getUserBalanceWithRetry(user.username);
       let newBalance = null;
       if (balanceResult.success) {
         newBalance = balanceResult.balance;
@@ -8971,9 +9762,10 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       if (_rouletteClaim) messageContent += `\n🎰 Incluye tu premio de la ruleta diaria: +${_rouletteClaim.pct}% extra (ya utilizado).`;
       // #127: el bonus de esta carga fue el BONO GENERAL de carga (acreditado OK). Texto editable en COMANDOS.
       if (_generalClaim) {
+        const _gNote = _rollNote(_generalClaim.credit); // #129b: vacía salvo que haya entrado en jugaygana.io con rollover
         const _gLine = await renderSystemCommand('/sys_deposit_general_bonus', '🎉 Incluye el BONO GENERAL de carga: +{pct}% extra (${bonus}).',
-          { pct: _generalClaim.pct, bonus: Number(_generalClaim.amount).toLocaleString('es-AR') });
-        if (_gLine) messageContent += '\n' + _gLine;
+          { pct: _generalClaim.pct, bonus: Number(_generalClaim.amount).toLocaleString('es-AR'), rollover: _gNote });
+        if (_gLine) messageContent += '\n' + _gLine + ((_gNote && !_gLine.includes(_gNote.trim().slice(0, 30))) ? _gNote : '');
       }
       
       const systemMessage = await Message.create({
@@ -9021,7 +9813,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       // que reintentar el bonus manualmente. El cliente NO ve este mensaje.
       if (bonusRequested && !bonusActuallyApplied) {
         try {
-          const alertContent = `⚠️ BONUS NO APLICADO en JUGAYGANA\n\n• Carga: $${amount} ✅ acreditada\n• Bonus pedido: $${bonus} ❌ NO acreditado\n• Motivo: ${bonusJgResult?.error || 'desconocido'}\n\nReintentá el bonus desde el botón "Bonus". El cliente NO fue informado del bonus.`;
+          const alertContent = `⚠️ BONUS NO APLICADO en ${_pfName}\n\n• Carga: $${amount} ✅ acreditada\n• Bonus pedido: $${bonus} ❌ NO acreditado\n• Motivo: ${bonusJgResult?.error || 'desconocido'}\n\nReintentá el bonus desde el botón "Bonus". El cliente NO fue informado del bonus.`;
           const alertMsg = await Message.create({
             id: uuidv4(),
             senderId: 'admin',
@@ -9160,12 +9952,29 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
         });
       }
 
+      // #129d (B6 / B1): rastro DURABLE en la carga de un bono general que no quedó aplicado (ambiguo / fallado / todavía
+      // confirmándose) y de un bono automático de la cascada que quedó ambiguo. Las notas de chat vencen; esto no.
+      let _depositTxMeta = (bonusRequested && !bonusActuallyApplied) ? {
+        // Trazabilidad: agente pidió bonus pero no entró. Sirve para reportes
+        // de discrepancias y para que el admin sepa que hubo intento fallido.
+        requestedBonus: parseFloat(bonus),
+        bonusFailureReason: jugaygana.errToString(bonusJgResult?.error || 'desconocido'),
+        bonusAmbiguous: !!(bonusJgResult && bonusJgResult.ambiguous) || undefined // #129
+      } : null;
+      if (_gbWin && !_generalClaim) {
+        _depositTxMeta = Object.assign({}, _depositTxMeta || {}, { generalBonus: {
+          status: _generalBusy ? 'pending' : (_generalStatus || 'unknown'), amount: Math.floor(Number(_gbPlan && _gbPlan.amount) || 0),
+          reference: `vip-genbono-${_depositTxId}`, at: new Date() } });
+      }
+      if (_autoBonusAmbiguous) _depositTxMeta = Object.assign({}, _depositTxMeta || {}, { autoBonusAmbiguous: _autoBonusAmbiguous });
+      // Un % de ruleta / historia que sigue confirmándose en segundo plano: queda anotado (y si termina ambiguo, su cierre tardío lo marca).
+      else if (_rouletteBusy || _storyBusy) _depositTxMeta = Object.assign({}, _depositTxMeta || {}, { autoBonusPending: _rouletteBusy ? 'roulette' : 'story' });
       // Transaction de la carga principal. El campo bonus refleja lo que se
       // acreditó realmente, no lo que se pidió: si el bonus falló queda en 0.
       // Esto mantiene la consistencia con la Transaction tipo 'bonus' separada
       // (más abajo) que sólo se crea si el bonus efectivamente entró.
       await Transaction.create({
-        id: uuidv4(),
+        id: _depositTxId, // #129c: el id generado al empezar el request (los bonos automáticos de esta carga lo llevan en su reference)
         type: 'deposit',
         amount: parseFloat(amount),
         bonus: bonusActuallyApplied ? parseFloat(bonus) : 0,
@@ -9176,12 +9985,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
         adminUsername: req.user?.username,
         adminRole: req.user?.role || 'admin',
         transactionId: result.data?.transfer_id || result.data?.transferId,
-        metadata: bonusRequested && !bonusActuallyApplied ? {
-          // Trazabilidad: agente pidió bonus pero no entró. Sirve para reportes
-          // de discrepancias y para que el admin sepa que hubo intento fallido.
-          requestedBonus: parseFloat(bonus),
-          bonusFailureReason: bonusJgResult?.error || 'desconocido'
-        } : null,
+        metadata: _depositTxMeta,
         timestamp: new Date()
       });
 
@@ -9201,6 +10005,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
           adminUsername: req.user?.username,
           adminRole: req.user?.role || 'admin',
           transactionId: bonusJgResult.data?.transfer_id,
+          ..._giftMeta(bonusJgResult), // #129 (#222)
           timestamp: new Date()
         });
       }
@@ -9233,11 +10038,15 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
         `balanceLookup=${balanceResult.success ? 'ok' : 'failed'}`
       );
 
+      // #129 (#224b del gemelo): bono del cajero AMBIGUO (pudo haber entrado) ⇒ mensaje propio: NUNCA "reintentá" (se le pagaría dos veces).
+      const _bonusAmbiguous = bonusRequested && !bonusActuallyApplied && !!(bonusJgResult && bonusJgResult.ambiguous);
       res.json({
         success: true,
-        message: bonusRequested && !bonusActuallyApplied
-          ? 'Depósito acreditado, pero el bonus FALLÓ en JUGAYGANA. Reintentá el bonus manualmente.'
-          : 'Depósito realizado correctamente',
+        message: _bonusAmbiguous
+          ? `Depósito acreditado, pero el bonus de $${Math.round(parseFloat(bonus) || 0).toLocaleString('es-AR')} quedó SIN CONFIRMAR (pudo haber entrado). NO lo repitas: verificá el saldo en la plataforma.`
+          : (bonusRequested && !bonusActuallyApplied
+            ? `Depósito acreditado, pero el bonus FALLÓ en ${_pfName}. Reintentá el bonus manualmente.`
+            : 'Depósito realizado correctamente'),
         newBalance: newBalance,
         transactionId: result.data?.transfer_id || result.data?.transferId,
         // Banderas explícitas para que el panel admin sepa exactamente qué pasó.
@@ -9246,7 +10055,8 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
         // Solo con fallo LIMPIO: si quedó en segundo plano o AMBIGUO, el bono pudo entrar y el toast "reintentá el bonus" sería peligroso.
         bonusRequested: bonusRequested || (_gbReplacedAgent > 0 && _generalStatus === 'failed'),
         bonusApplied: bonusActuallyApplied,
-        bonusError: bonusRequested && !bonusActuallyApplied ? bonusJgResult?.error
+        bonusAmbiguous: _bonusAmbiguous, // #129
+        bonusError: bonusRequested && !bonusActuallyApplied ? jugaygana.errToString(bonusJgResult?.error || 'sin respuesta')
           : ((_gbReplacedAgent > 0 && _generalStatus === 'failed') ? 'iba el BONO GENERAL (mayor) en lugar de tu bonus y NO se pudo acreditar' : null),
         generalBonus: _generalClaim ? { pct: _generalClaim.pct, amount: _generalClaim.amount } : null,
         // #127b: para el toast del panel. 'pending' = sigue confirmándose en segundo plano; 'ambiguous' = pudo haber entrado
@@ -9257,7 +10067,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
       });
     } else {
       logger.error(`[deposit] FAIL admin=${req.user?.username} user=${user.username} amount=$${amount} bonus=$${bonus || 0} error=${result.error || 'sin error'}`);
-      res.status(400).json({ error: result.error });
+      res.status(400).json({ error: jugaygana.errToString(result.error || 'No se pudo realizar la carga') });
     }
   } catch (error) {
     console.error('Error realizando depósito:', error);
@@ -9268,7 +10078,7 @@ app.post('/api/admin/deposit', authMiddleware, depositorMiddleware, async (req, 
 app.get('/api/admin/balance/:username', authMiddleware, adminMiddleware, async (req, res) => {
   try {
     const { username } = req.params;
-    const result = await jugayganaMovements.getUserBalance(username);
+    const result = await plat.getUserBalance(username); // #129 (#197)
     
     if (result.success) {
       res.json({ balance: result.balance });
@@ -9311,7 +10121,7 @@ app.post('/api/admin/withdrawal', authMiddleware, withdrawerMiddleware, async (r
       });
     }
 
-    const result = await jugaygana.withdrawFromUser(user.username, amount, description);
+    const result = await plat.withdrawFromUser(user.username, amount, description); // #129 (#197)
     
     if (result.success) {
       await recordUserActivity(user.id, 'withdrawal', amount);
@@ -9320,7 +10130,7 @@ app.post('/api/admin/withdrawal', authMiddleware, withdrawerMiddleware, async (r
 
       // Obtener saldo actualizado del usuario. Reintenta para evitar "saldo $0"
       // engañoso cuando getUserBalance falla transitoriamente post-retiro.
-      const balanceResult = await jugayganaMovements.getUserBalanceWithRetry(user.username);
+      const balanceResult = await plat.getUserBalanceWithRetry(user.username);
       let newBalance = null;
       if (balanceResult.success) {
         newBalance = balanceResult.balance;
@@ -9468,10 +10278,11 @@ app.post('/api/admin/bonus', authMiddleware, depositorMiddleware, async (req, re
 
     // Pasamos jugayganaUserId guardado para saltearse el lookup en ShowUsers.
     // Bypasea el bug "user not found" por paginación / scoping de sub-agentes.
-    const depositResult = await jugaygana.creditUserBalance(
+    const depositResult = await plat.creditUserBalance(
       resolvedUsername,
       bonusAmount,
-      bonusUser.jugayganaUserId || null
+      bonusUser.jugayganaUserId || null,
+      { rolloverFlow: 'bonoManual', description: `BONO manual — bonificación otorgada por el agente ${(req.user && req.user.username) || '?'} desde el panel` } // #129 (#205 · #222 descripción detallada)
     );
 
     if (depositResult.success) {
@@ -9492,11 +10303,12 @@ app.post('/api/admin/bonus', authMiddleware, depositorMiddleware, async (req, re
         adminUsername: req.user?.username,
         adminRole: req.user?.role || 'admin',
         transactionId: depositResult.data?.transfer_id || depositResult.data?.transferId,
+        ..._giftMeta(depositResult), // #129 (#222)
         timestamp: new Date()
       });
 
       // Obtener saldo actualizado para incluirlo en el mensaje (con retry)
-      const balanceResult = await jugayganaMovements.getUserBalanceWithRetry(resolvedUsername);
+      const balanceResult = await plat.getUserBalanceWithRetry(resolvedUsername);
       const newBalance = balanceResult.success ? balanceResult.balance : null;
       if (!balanceResult.success) {
         logger.warn(`[bonus] getUserBalanceWithRetry falló para ${resolvedUsername} tras bonus $${bonusAmount}. error=${balanceResult.error}`);
@@ -9546,7 +10358,9 @@ app.post('/api/admin/bonus', authMiddleware, depositorMiddleware, async (req, re
       });
     } else {
       logger.error(`[bonus] FAIL admin=${req.user?.username} user=${resolvedUsername} amount=$${bonusAmount} error=${depositResult.error || 'sin error'}`);
-      res.status(400).json({ error: depositResult.error || 'Error al aplicar bonificación' });
+      // #129 (#151 del gemelo): un resultado ambiguo (usuario en jugaygana.io, la plataforma no confirmó) puede haber entrado → alerta y NO "reintentá".
+      if (depositResult.ambiguous) await _alertMoneyAmbiguous('Bonus manual', bonusUser.id, resolvedUsername, bonusAmount, depositResult.error);
+      res.status(depositResult.ambiguous ? 502 : 400).json({ error: jugaygana.errToString(depositResult.error || 'Error al aplicar bonificación'), ambiguous: !!depositResult.ambiguous });
     }
   } catch (error) {
     console.error('Error realizando bonificación:', error);
@@ -9591,6 +10405,7 @@ io.on('connection', (socket) => {
       if (['admin', 'depositor', 'withdrawer', 'comunidad'].includes(decoded.role)) {
         connectedAdmins.set(decoded.userId, socket);
         socket.join('admins'); // Unir a sala de admins
+        if (decoded.role === 'admin') socket.join('admins_general'); // #129c: avisos que son solo del admin general (mudanza)
         logger.info(`Admin connected: ${decoded.username} (${decoded.role}) socket=${socket.id}`);
         broadcastStats();
       } else {
@@ -9614,6 +10429,7 @@ io.on('connection', (socket) => {
   socket.on('join_admin_room', () => {
     if (['admin', 'depositor', 'withdrawer', 'comunidad'].includes(socket.role)) {
       socket.join('admins');
+      if (socket.role === 'admin') socket.join('admins_general'); // #129c
       logger.debug(`Admin ${socket.username} (${socket.role}) joined admin room`);
     }
   });
@@ -10893,7 +11709,7 @@ app.post('/api/movements/deposit', authMiddleware, depositorMiddleware, async (r
       return res.status(400).json({ error: 'Monto mínimo $100' });
     }
     
-    const result = await jugaygana.depositToUser(
+    const result = await plat.depositToUser( // #129 (#197)
       username,
       amount,
       `Depósito desde Sala de Juegos - ${new Date().toLocaleString('es-AR')}`
@@ -10968,7 +11784,7 @@ app.post('/api/movements/withdraw', authMiddleware, async (req, res) => {
     }
     withdrawLockAcquired = true;
 
-    const result = await jugaygana.withdrawFromUser(
+    const result = await plat.withdrawFromUser( // #129 (#197)
       username,
       amountNum,
       `Retiro desde Sala de Juegos - ${new Date().toLocaleString('es-AR')}`
@@ -11008,7 +11824,7 @@ app.post('/api/movements/withdraw', authMiddleware, async (req, res) => {
 app.get('/api/movements/balance', authMiddleware, async (req, res) => {
   try {
     const username = req.user.username;
-    const result = await jugayganaMovements.getUserBalance(username);
+    const result = await plat.getUserBalance(username); // #129 (#197)
 
     if (result.success) {
       res.json({ balance: result.balance });
@@ -11096,14 +11912,19 @@ app.post('/api/withdrawal/request', authMiddleware, async (req, res) => {
     // descuento falla y no se paga — y al rechazar no hay que devolver nada.
     // CON retry (2 intentos): JUGAYGANA es flaky y a veces el lookup de saldo tarda/falla;
     // el reintento entra la mayoría de las veces. Cada intento ya falla rápido (timeout 12s).
-    const balanceResult = await jugayganaMovements.getUserBalanceWithRetry(username, { maxAttempts: 2, baseDelayMs: 400 });
+    const balanceResult = await plat.getUserBalanceWithRetry(username, { maxAttempts: 2, baseDelayMs: 400 }); // #129 (#197)
     if (!balanceResult.success) {
       return res.status(503).json({
         error: 'La plataforma está demorada en este momento. Esperá unos segundos y volvé a intentar el retiro.',
         code: 'PLATFORM_SLOW'
       });
     }
-    const available = Number(balanceResult.balance) || 0;
+    // #129 (#201): cuenta mudándose → no es "saldo insuficiente": que pruebe en un minuto.
+    if (balanceResult.migrating) {
+      return res.status(503).json({ error: plat.MIGRATING_MSG, code: 'PLATFORM_SLOW' });
+    }
+    // #129 (#197): con rollover en la plataforma nueva lo retirable es `available`, no `balance`.
+    const available = Number(plat.withdrawable(balanceResult)) || 0;
     if (available < amountNum) {
       return res.status(400).json({
         error: available <= 0
@@ -11574,6 +12395,12 @@ app.get('/api/fire/status', authMiddleware, async (req, res) => {
         pendingCashRewardDesc = '';
       }
     }
+    // #129d: un premio FRENADO en jugaygana.io (no confirmó la acreditación) se muestra como reclamable: al tocarlo se reintenta
+    // con la MISMA reference (si ya había entrado vuelve "duplicate" y no se acredita de nuevo). Ver /api/fire/claim-reward.
+    if (!(pendingCashReward > 0)) {
+      const _fh = (Array.isArray(fireStreak.cashRewardHolds) ? fireStreak.cashRewardHolds : []).find(h => h && h.platform === 'partner' && Number(h.amount) > 0);
+      if (_fh) { pendingCashReward = Number(_fh.amount); pendingCashRewardDay = Number(_fh.day) || 0; pendingCashRewardDesc = String(_fh.desc || ''); }
+    }
 
     // Construir lista de milestones con estado para la UI (premios editables desde el panel)
     const FIRE_MILESTONES = await getFireMilestones();
@@ -11668,6 +12495,7 @@ app.post('/api/fire/claim', authMiddleware, async (req, res) => {
           fireStreak.pendingCashReward = milestone.reward;
           fireStreak.pendingCashRewardDay = fireStreak.streak;
           fireStreak.pendingCashRewardDesc = milestone.desc;
+          fireStreak.pendingCashRewardId = uuidv4(); // #129d: id estable del premio (reference `vip-fire-<id>` en jugaygana.io)
           // Req 1: Guardar la fecha Argentina en que se desbloqueó para auto-expirar al día siguiente
           fireStreak.pendingCashRewardDate = todayArgentina;
           message = `🔥 ¡${fireStreak.streak} días de racha! Tenés una recompensa de $${milestone.reward.toLocaleString()} para reclamar en el recuadro de Fueguito.`;
@@ -11706,6 +12534,76 @@ app.post('/api/fire/claim', authMiddleware, async (req, res) => {
   }
 });
 
+// #129d FUEGUITO — premio FRENADO (la plataforma no confirmó la acreditación: pudo haber entrado o no).
+// En jugaygana.io se reintenta con la MISMA reference (`vip-fire-<id>`): si ya había entrado, la plataforma responde
+// "duplicate" (éxito sin acreditar de nuevo) y se da por pagado; si no había entrado, entra ahora. Una sola vez en cualquier caso.
+// En la JUGAYGANA vieja no hay reference idempotente: NO se reintenta solo (lo verifica una persona; hay alerta 🛑).
+// Devuelve { status, body } para responder, o null si no hay nada que hacer acá (seguir con el reclamo normal).
+// #129e:
+//   · F2 recorre TODOS los frenados de jugaygana.io (antes solo el primero: uno trabado tapaba a los demás), como mucho 3 por pedido;
+//   · F3 cada reintento se RECLAMA antes de llamar a la plataforma (`cashRewardHolds.$.retryAt`, atómico): dos pedidos a la vez no
+//     mandan el mismo premio dos veces (ya no depende solo de que la plataforma deduplique bajo concurrencia);
+//   · F2 un RECHAZO DEFINITIVO de jugaygana.io (respuesta clara de negocio, no ambigua) saca el premio de "frenado" y lo devuelve
+//     a PENDIENTE con el mismo id. Es seguro: la reference es la misma del intento original, así que si aquel hubiera entrado la
+//     plataforma habría contestado "duplicate" (éxito), no un rechazo; y el próximo reclamo vuelve a mandar ESA reference.
+const FIRE_HOLD_RETRY_LOCK_MS = 2 * 60 * 1000;   // un reintento en curso tapa a los demás pedidos durante este rato
+const FIRE_HOLD_FRESH_MS = 20 * 60 * 1000;       // JUGAYGANA vieja (sin reference): "no entró" recién después de esto (igual que sorteos)
+async function _fireRetryHeldReward(userId, username, holds, hasPending) {
+  const list = (Array.isArray(holds) ? holds : [holds]).filter(h => h && h.id);
+  const first = list.find(h => h.platform === 'partner') || list[0] || null;
+  const heldMsg = `Tu recompensa de $${(Number(first && first.amount) || 0).toLocaleString('es-AR')} quedó en verificación. Si en un rato no la ves acreditada, escribinos por el chat.`;
+  const stillHeld = () => (hasPending ? null : { status: 409, body: { error: heldMsg, held: true } }); // con un premio NUEVO pendiente, ese sigue su camino
+  let u = null;
+  try { u = await User.findOne({ id: userId }).select('platform platformMigrating').lean(); } catch (_) {}
+  const cand = list.filter(h => h.ref && Number(h.amount) > 0 && h.platform === 'partner');
+  if (!cand.length || !u || u.platform !== 'partner') return stillHeld();
+  for (const hold of cand.slice(0, 3)) {
+    const amount = Number(hold.amount) || 0;
+    const desc = String(hold.desc || `Recompensa Fueguito día ${hold.day || ''}`).trim();
+    // F3: reclamo atómico del reintento (uno solo por premio a la vez).
+    let claim = null;
+    try {
+      claim = await FireStreak.updateOne(
+        { userId, cashRewardHolds: { $elemMatch: { id: hold.id, retryAt: { $not: { $gt: new Date(Date.now() - FIRE_HOLD_RETRY_LOCK_MS) } } } } },
+        { $set: { 'cashRewardHolds.$.retryAt': new Date() } });
+    } catch (claimErr) { logger.warn(`[FIRE_REWARD] no se pudo reclamar el reintento del premio frenado de ${username} (ref ${hold.ref}): ${claimErr.message}`); }
+    if (!claim || !(claim.modifiedCount || claim.nModified)) continue; // otro pedido lo está reintentando ahora (o ya se resolvió)
+    let r;
+    try {
+      r = await plat.makeBonus(username, amount, desc + ' - Sala de Juegos', { reference: String(hold.ref), rolloverFlow: 'fire', description: `REGALO — Fueguito (racha diaria): ${desc}` });
+    } catch (retryErr) { // excepción: no se sabe (o no se envió nada) ⇒ sigue frenado, nunca se da por rechazado
+      r = { success: false, ambiguous: true, error: retryErr && retryErr.message };
+    }
+    if (r && r.success) {
+      // Pagado (recién ahora, o ya había entrado). Solo UN request lo da por cerrado (el que saca el frenado de la lista).
+      const closed = await FireStreak.updateOne({ userId, 'cashRewardHolds.id': hold.id }, { $pull: { cashRewardHolds: { id: hold.id } }, $inc: { totalClaimed: amount } });
+      if (closed && (closed.modifiedCount || closed.nModified)) {
+        try {
+          await Transaction.create({ id: uuidv4(), type: 'fire_reward', userId, username, amount, description: `Fueguito - ${desc}`, ..._giftMeta(r), timestamp: new Date() });
+        } catch (txErr) { logger.error(`[FIRE_REWARD] Error al guardar transacción (premio frenado) userId=${userId}: ${txErr.message}`); }
+        logger.info(`[FIRE_REWARD] premio frenado de ${username} resuelto: $${amount} ref=${hold.ref} ${r.duplicate ? '(ya había entrado: duplicate)' : '(entró en el reintento)'}`);
+      }
+      return { status: 200, body: { success: true, reward: amount, message: `🎉 ¡$${amount.toLocaleString()} acreditados en tu cuenta!${r.duplicate ? '' : _rollNote(r)}` } };
+    }
+    const errTxt = jugaygana.errToString((r && r.error) || 'sin detalle');
+    // F2: rechazo DEFINITIVO de jugaygana.io (ni ambiguo ni "mudándose") ⇒ vuelve a pendiente con el mismo id (si no hay otro pendiente).
+    if (r && !r.ambiguous && r.code !== 'migrating' && r.platform === 'partner') {
+      let back = null;
+      try {
+        back = await FireStreak.updateOne(
+          { userId, 'cashRewardHolds.id': hold.id, pendingCashReward: { $not: { $gt: 0 } } },
+          { $pull: { cashRewardHolds: { id: hold.id } }, $set: { pendingCashReward: amount, pendingCashRewardDay: Number(hold.day) || 0, pendingCashRewardDesc: String(hold.desc || ''), pendingCashRewardDate: getArgentinaDateString(), pendingCashRewardId: String(hold.id) } });
+      } catch (backErr) { logger.error(`[FIRE_REWARD] no se pudo devolver a pendiente el premio frenado userId=${userId} ref=${hold.ref}: ${backErr.message}`); }
+      if (back && (back.modifiedCount || back.nModified)) {
+        logger.warn(`[FIRE_REWARD] premio frenado de ${username} ($${amount}, ref ${hold.ref}): jugaygana.io lo RECHAZÓ (${errTxt}) — no había entrado; vuelve a pendiente con la misma reference`);
+        return { status: 400, body: { error: 'Error al acreditar recompensa: ' + errTxt } };
+      }
+    }
+    logger.warn(`[FIRE_REWARD] premio frenado de ${username} ($${amount}, ref ${hold.ref}): el reintento no se confirmó (${errTxt}) — sigue frenado`);
+  }
+  return stillHeld();
+}
+
 // Reclamar recompensa pendiente de Fueguito (efectivo)
 app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
   try {
@@ -11713,6 +12611,12 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
     const username = req.user.username;
 
     const fireStreak = await FireStreak.findOne({ userId });
+    // #129d: primero, un premio FRENADO de antes (ver _fireRetryHeldReward).
+    const _holds = (fireStreak && Array.isArray(fireStreak.cashRewardHolds)) ? fireStreak.cashRewardHolds.filter(h => h && h.id) : [];
+    if (_holds.length) {
+      const hr = await _fireRetryHeldReward(userId, username, _holds, !!(fireStreak.pendingCashReward > 0)); // #129e: todos los frenados, no solo el primero
+      if (hr) return res.status(hr.status).json(hr.body);
+    }
     if (!fireStreak || !fireStreak.pendingCashReward || fireStreak.pendingCashReward <= 0) {
       return res.status(400).json({ error: 'No hay recompensa pendiente para reclamar.' });
     }
@@ -11751,6 +12655,11 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
     // "gana" el documento con el monto (los demás reciben null → abortan). Antes se
     // acreditaba con makeBonus y RECIÉN DESPUÉS se ponía el flag en 0, así que N
     // requests leían el mismo pendingCashReward>0 y cobraban el premio N veces.
+    // #129d: el premio tiene un id ESTABLE guardado ANTES de llamar a la plataforma (si es un premio anterior a esto, se le pone
+    // acá, atómico: solo si todavía no tiene). La reserva de abajo NO lo borra: un reintento del mismo premio usa el mismo id.
+    await FireStreak.updateOne(
+      { userId, pendingCashReward: { $gt: 0 }, $or: [{ pendingCashRewardId: '' }, { pendingCashRewardId: null }, { pendingCashRewardId: { $exists: false } }] },
+      { $set: { pendingCashRewardId: uuidv4() } });
     const reserved = await FireStreak.findOneAndUpdate(
       { userId, pendingCashReward: { $gt: 0 } },
       { $set: { pendingCashReward: 0, pendingCashRewardDay: 0, pendingCashRewardDesc: '', pendingCashRewardDate: '' } },
@@ -11772,7 +12681,55 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
       try { return JSON.stringify(value); } catch { return String(value); }
     };
 
-    const bonusResult = await jugayganaMovements.makeBonus(username, rewardAmount, rewardDesc + ' - Sala de Juegos');
+    // #129d: reference ESTABLE por premio (`vip-fire-<id>`), no una al azar por llamada: si jugaygana.io acredita y no contesta,
+    // el reintento manda la misma y la plataforma no acredita dos veces. (La JUGAYGANA vieja ignora la reference: ahí todo sigue igual.)
+    let fireRewardId = String(reserved.pendingCashRewardId || '');
+    if (!fireRewardId) { // no debería pasar (se puso arriba): igual queda guardado ANTES de llamar
+      fireRewardId = uuidv4();
+      await FireStreak.updateOne({ userId, pendingCashReward: 0 }, { $set: { pendingCashRewardId: fireRewardId } });
+    }
+    const fireRef = `vip-fire-${fireRewardId}`;
+
+    // #129e (F1): la llamada puede TIRAR (la fachada rutea leyendo la base; el cliente HTTP también puede). El pendiente ya está
+    // en 0 por la reserva: sin este try, el `catch` general respondía 500 y el premio se perdía sin rastro ni alerta.
+    //   · excepción ANTES de enviar (`platformNotSent`: la marca la fachada cuando falló el ruteo, no salió nada hacia ninguna
+    //     plataforma) ⇒ fallo limpio: el premio vuelve a pendiente (rama de abajo);
+    //   · cualquier otra excepción ⇒ pudo haberse enviado: se trata como AMBIGUO (frenado + alerta), nunca como "no entró".
+    let bonusResult;
+    try {
+      bonusResult = await plat.makeBonus(username, rewardAmount, rewardDesc + ' - Sala de Juegos', { rolloverFlow: 'fire', description: `REGALO — Fueguito (racha diaria): ${rewardDesc}`, reference: fireRef }); // #129 (#205 · #222): `opts.description` solo viaja a jugaygana.io (la vieja recibe el texto de siempre)
+    } catch (bonusErr) {
+      const _bm = String((bonusErr && bonusErr.message) || bonusErr || 'error');
+      if (bonusErr && bonusErr.platformNotSent === true) {
+        logger.error(`[FIRE_REWARD] no se pudo rutear el premio de ${username} (ref ${fireRef}): ${_bm} — no se envió nada, vuelve a pendiente`);
+        bonusResult = { success: false, notSent: true, error: 'No pudimos procesar tu recompensa en este momento. Probá de nuevo en un minuto.' };
+      } else {
+        logger.error(`[FIRE_REWARD] excepción acreditando el premio de ${username} (ref ${fireRef}): ${_bm} — pudo haberse enviado: queda frenado`);
+        bonusResult = { success: false, ambiguous: true, thrown: true, error: `Excepción durante la acreditación (${_bm.slice(0, 200)})` };
+      }
+    }
+    if (!bonusResult || typeof bonusResult !== 'object') bonusResult = { success: false, ambiguous: true, thrown: true, error: 'La plataforma no devolvió un resultado' }; // sin resultado = no se sabe
+
+    if (!bonusResult.success && bonusResult.ambiguous) {
+      // #129d (regla #151): la plataforma NO confirmó — pudo haber entrado o no. El premio NO vuelve a quedar reclamable a
+      // ciegas: queda FRENADO (con su reference) + alerta. `code:'migrating'` no pasa por acá (no es ambiguous: no se movió nada).
+      let holdPlatform = bonusResult.platform === 'partner' ? 'partner' : 'jugaygana';
+      if (bonusResult.thrown) { // #129e (F1): la excepción no dice a qué plataforma iba ⇒ se mira al usuario; si ni eso se puede, 'unknown' (lo resuelve una persona)
+        try { const _pu = await User.findOne({ id: userId }).select('platform').lean(); holdPlatform = _pu ? (_pu.platform === 'partner' ? 'partner' : 'jugaygana') : 'unknown'; } catch (_) { holdPlatform = 'unknown'; }
+      }
+      try {
+        await FireStreak.updateOne({ userId }, { $push: { cashRewardHolds: {
+          id: fireRewardId, ref: fireRef, amount: rewardAmount, day: reserved.pendingCashRewardDay || 0, desc: reserved.pendingCashRewardDesc || '',
+          date: reserved.pendingCashRewardDate || '', platform: holdPlatform, at: new Date(), error: String(jugaygana.errToString(bonusResult.error) || '').slice(0, 300)
+        } } });
+      } catch (holdErr) {
+        logger.error(`[FIRE_REWARD] no se pudo anotar el premio frenado userId=${userId} ref=${fireRef} monto=${rewardAmount}: ${holdErr.message}`);
+      }
+      // #129e (F4): el id pasó al frenado; el campo del "pendiente" se limpia (solo si sigue siendo ESTE y no hay un premio nuevo).
+      await FireStreak.updateOne({ userId, pendingCashRewardId: fireRewardId, pendingCashReward: { $not: { $gt: 0 } } }, { $set: { pendingCashRewardId: '' } }).catch(() => {});
+      await _alertMoneyAmbiguous(`Fueguito — premio en plata (ref ${fireRef})`, userId, username, rewardAmount, bonusResult.error, holdPlatform === 'unknown' ? undefined : holdPlatform);
+      return res.status(409).json({ error: 'No pudimos confirmar la acreditación de tu recompensa. Quedó en verificación: si en un rato no la ves en tu saldo, escribinos por el chat.', held: true });
+    }
 
     if (!bonusResult.success) {
       // La acreditación falló → DEVOLVER el premio a pendiente para que el cliente
@@ -11785,7 +12742,8 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
             pendingCashReward: rewardAmount,
             pendingCashRewardDay: reserved.pendingCashRewardDay,
             pendingCashRewardDesc: reserved.pendingCashRewardDesc,
-            pendingCashRewardDate: reserved.pendingCashRewardDate
+            pendingCashRewardDate: reserved.pendingCashRewardDate,
+            pendingCashRewardId: fireRewardId // #129d: el MISMO id → el reintento manda la misma reference
           } }
         );
       } catch (restoreErr) {
@@ -11803,6 +12761,8 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
 
     // Acreditado OK: sumar al total (atómico; el flag pendiente ya quedó en 0 por la reserva).
     await FireStreak.updateOne({ userId }, { $inc: { totalClaimed: rewardAmount } }).catch(() => {});
+    // #129d: premio pagado → se limpia su id (solo si sigue siendo el de este premio: uno nuevo ya tiene el suyo).
+    await FireStreak.updateOne({ userId, pendingCashRewardId: fireRewardId }, { $set: { pendingCashRewardId: '' } }).catch(() => {});
 
     try {
       await Transaction.create({
@@ -11812,6 +12772,7 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
         username,
         amount: rewardAmount,
         description: `Fueguito - ${rewardDesc}`,
+        ..._giftMeta(bonusResult), // #129 (#222)
         timestamp: new Date()
       });
     } catch (txErr) {
@@ -11823,13 +12784,97 @@ app.post('/api/fire/claim-reward', authMiddleware, async (req, res) => {
     res.json({
       success: true,
       reward: rewardAmount,
-      message: `🎉 ¡$${rewardAmount.toLocaleString()} acreditados en tu cuenta!`
+      message: `🎉 ¡$${rewardAmount.toLocaleString()} acreditados en tu cuenta!${_rollNote(bonusResult)}`
     });
   } catch (error) {
     console.error('Error reclamando recompensa Fueguito:', error);
     res.status(500).json({ error: 'Error del servidor' });
   }
 });
+
+// ===== #129e FUEGUITO — premios FRENADOS: verlos y resolverlos a mano (SOLO admin general) =====
+// Un premio frenado es plata que pudo haber entrado o no (`cashRewardHolds`). Hasta acá no tenía salida manual: en la JUGAYGANA
+// vieja quedaba en 409 para siempre. Mismo criterio que el `pay-resolve` de sorteos:
+//   · "ya entró"  ⇒ NO se manda plata: se saca de frenados, suma a `totalClaimed` y se registra el movimiento (`fire_reward`).
+//   · "no entró"  ⇒ vuelve a PENDIENTE con el MISMO id (misma reference `vip-fire-<id>`), reclamable HOY por el cliente.
+//       - intento en jugaygana.io: es seguro aunque la persona se equivoque — el reclamo siguiente manda la misma reference y, si
+//         el premio en realidad había entrado, la plataforma contesta "duplicate" (no paga dos veces). Solo se espera a que no haya
+//         un reintento en curso (`FIRE_HOLD_RETRY_LOCK_MS`).
+//       - intento en la JUGAYGANA vieja (o plataforma desconocida): NO hay reference que deduplique ⇒ el reclamo siguiente paga de
+//         nuevo. Por eso no se acepta antes de `FIRE_HOLD_FRESH_MS` (el envío original puede seguir en vuelo) y la decisión es de
+//         una persona que miró el historial.
+// Los frenados cuentan en el contador de atención del ítem 🚚 Mudanza (`attention.fireHolds`).
+const FIRE_HOLDS_FILTER = { 'cashRewardHolds.id': { $exists: true } }; // usa el índice parcial de FireStreak (vacío si no hay frenados)
+async function _fireHoldsIntoAttention(att) {
+  try {
+    const n = await FireStreak.countDocuments(FIRE_HOLDS_FILTER);
+    if (att && n > 0) { att.fireHolds = n; att.total = (Number(att.total) || 0) + n; att.idle = false; }
+    else if (att) att.fireHolds = 0;
+  } catch (_) { /* el contador no puede romper el estado de la mudanza */ }
+  return att;
+}
+app.get('/api/admin/fire/holds', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const docs = await FireStreak.find(FIRE_HOLDS_FILTER).select('userId username cashRewardHolds pendingCashReward').limit(300).lean();
+    const out = [];
+    for (const d of docs) for (const h of (Array.isArray(d.cashRewardHolds) ? d.cashRewardHolds : [])) {
+      if (!h || !h.id) continue;
+      out.push({ userId: d.userId, username: d.username, id: String(h.id), ref: h.ref || null, amount: Number(h.amount) || 0, day: Number(h.day) || 0, desc: String(h.desc || ''),
+        date: h.date || '', platform: h.platform || 'jugaygana', at: h.at || null, retryAt: h.retryAt || null, error: String(h.error || '').slice(0, 300), hasPending: Number(d.pendingCashReward) > 0 });
+    }
+    out.sort((x, y) => new Date(x.at || 0) - new Date(y.at || 0));
+    res.json({ success: true, holds: out });
+  } catch (e) { logger.error('[FIRE_REWARD] holds: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
+});
+app.post('/api/admin/fire/holds/resolve', authMiddleware, adminMiddleware, async (req, res) => {
+  if (!_platAdminOnly(req, res)) return;
+  try {
+    const b = req.body || {}; const userId = String(b.userId || ''), holdId = String(b.holdId || '');
+    if (!userId || !holdId) return res.status(400).json({ error: 'Falta el premio a resolver.' });
+    if (b.entered !== true && b.entered !== false) return res.status(400).json({ error: 'Decí si la plata entró o no (entered: true / false).' });
+    const fs = await FireStreak.findOne({ userId }).select('userId username cashRewardHolds pendingCashReward').lean();
+    const hold = fs && (Array.isArray(fs.cashRewardHolds) ? fs.cashRewardHolds : []).find(h => h && String(h.id) === holdId);
+    if (!hold) return res.status(404).json({ error: 'Ese premio ya no está frenado (se resolvió). Recargá la lista.' });
+    const amount = Number(hold.amount) || 0; const username = fs.username; const by = req.user.username;
+    const desc = String(hold.desc || `Recompensa Fueguito día ${hold.day || ''}`).trim();
+    const pfName = hold.platform === 'partner' ? 'jugaygana.io' : (hold.platform === 'jugaygana' ? 'JUGAYGANA' : 'la plataforma');
+    if (b.entered === true) {
+      // Solo UNO lo cierra (el que lo saca de la lista). No se manda plata.
+      const closed = await FireStreak.updateOne({ userId, 'cashRewardHolds.id': holdId }, { $pull: { cashRewardHolds: { id: holdId } }, $inc: { totalClaimed: amount } });
+      if (!closed || !(closed.modifiedCount || closed.nModified)) return res.status(409).json({ error: 'Ese premio ya fue resuelto. Recargá la lista.' });
+      try {
+        await Transaction.create({ id: uuidv4(), type: 'fire_reward', userId, username, amount, description: `Fueguito - ${desc}`,
+          metadata: { fireHoldResolved: 'entered', fireRef: hold.ref || null, fireHoldPlatform: hold.platform || null, resolvedBy: by }, timestamp: new Date() });
+      } catch (txErr) { logger.error(`[FIRE_REWARD] Error al guardar transacción (frenado "ya entró") userId=${userId}: ${txErr.message}`); }
+      logger.warn(`[FIRE_REWARD] premio frenado de ${username} ($${amount}, ref ${hold.ref}) resuelto "YA ENTRÓ" por ${by}: se da por pagado SIN acreditar`);
+      try { await _emitAdminOnlyChatNote(userId, username, `✅ Fueguito: ${by} verificó en ${pfName} que los $${amount.toLocaleString('es-AR')} del premio (${desc}) YA habían entrado. Se dio por pagado sin volver a acreditar.`); } catch (_) {}
+      return res.json({ success: true, entered: true, amount });
+    }
+    // "no entró"
+    const isPartner = hold.platform === 'partner';
+    const lastTry = Math.max(new Date(hold.at || 0).getTime() || 0, new Date(hold.retryAt || 0).getTime() || 0);
+    const waitMs = lastTry + (isPartner ? FIRE_HOLD_RETRY_LOCK_MS : FIRE_HOLD_FRESH_MS) - Date.now();
+    if (waitMs > 0) {
+      const mins = Math.max(1, Math.ceil(waitMs / 60000));
+      return res.status(409).json({ code: 'SENDING_FRESH', waitMin: mins, error: isPartner
+        ? `Hay un intento de acreditación de este premio hace menos de ${Math.round(FIRE_HOLD_RETRY_LOCK_MS / 60000)} minutos (puede seguir en curso): esperá ${mins} minuto${mins === 1 ? '' : 's'}.`
+        : `El envío de este premio fue hace menos de ${Math.round(FIRE_HOLD_FRESH_MS / 60000)} minutos y todavía puede estar en curso: esperá ${mins} minuto${mins === 1 ? '' : 's'} y volvé a mirar el saldo del cliente antes de marcar "no entró".` });
+    }
+    const back = await FireStreak.updateOne(
+      { userId, 'cashRewardHolds.id': holdId, pendingCashReward: { $not: { $gt: 0 } } },
+      { $pull: { cashRewardHolds: { id: holdId } }, $set: { pendingCashReward: amount, pendingCashRewardDay: Number(hold.day) || 0, pendingCashRewardDesc: String(hold.desc || ''), pendingCashRewardDate: getArgentinaDateString(), pendingCashRewardId: holdId } });
+    if (!back || !(back.modifiedCount || back.nModified)) {
+      const cur = await FireStreak.findOne({ userId }).select('pendingCashReward cashRewardHolds').lean();
+      if (cur && Number(cur.pendingCashReward) > 0) return res.status(409).json({ code: 'HAS_PENDING', error: 'El cliente tiene OTRO premio de fueguito pendiente de reclamo. Que lo reclame (o que venza hoy) y volvé a resolver este.' });
+      return res.status(409).json({ error: 'Ese premio ya fue resuelto. Recargá la lista.' });
+    }
+    logger.warn(`[FIRE_REWARD] premio frenado de ${username} ($${amount}, ref ${hold.ref}, ${hold.platform}) resuelto "NO ENTRÓ" por ${by}: vuelve a pendiente con la misma reference`);
+    try { await _emitAdminOnlyChatNote(userId, username, `↩️ Fueguito: ${by} verificó en ${pfName} que los $${amount.toLocaleString('es-AR')} del premio (${desc}) NO entraron. Volvió a quedar pendiente: el cliente lo puede reclamar hoy.`); } catch (_) {}
+    return res.json({ success: true, entered: false, amount });
+  } catch (e) { logger.error('[FIRE_REWARD] holds/resolve: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
+});
+// ===== fin #129e FUEGUITO frenados =====
 
 // ============================================
 // CAMPAÑAS PUBLICITARIAS — CRUD y stats (admin)
@@ -13510,6 +14555,24 @@ app.get('/api/admin/transactions', authMiddleware, adminMiddleware, async (req, 
       }
     }
 
+    // #129 (#222) Regalos que jugaygana.io anotó como CARGA (salieron por depósito): hay que RESTARLOS de las cargas de la plataforma al cerrar.
+    let giftsAsDeposit = 0, giftsAsDepositCount = 0;
+    try {
+      const gd = await Transaction.aggregate([
+        { $match: Object.assign({}, baseQuery, { 'metadata.creditedAs': 'deposit' }) },
+        { $match: { type: { $nin: ['deposit', 'withdrawal'] } } },
+        { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } }]);
+      if (gd[0]) { giftsAsDeposit = gd[0].total || 0; giftsAsDepositCount = gd[0].count || 0; }
+    } catch (_) {}
+    // #129 (#222) Bonos anteriores re-emitidos al UNIFICAR: en la plataforma el Bono figura por (viejo + regalo) y hay una "Cancelación de bono" por el viejo.
+    let mergedBonus = 0, mergedBonusCount = 0;
+    try {
+      const mb = await Transaction.aggregate([
+        { $match: Object.assign({}, baseQuery, { 'metadata.mergedBonus': { $gt: 0 } }) },
+        { $group: { _id: null, total: { $sum: '$metadata.mergedBonus' }, count: { $sum: 1 } } }]);
+      if (mb[0]) { mergedBonus = mb[0].total || 0; mergedBonusCount = mb[0].count || 0; }
+    } catch (_) {}
+
     // Saldo neto = depósitos - retiros (bonos y reembolsos no afectan)
     const summary = {
       deposits,
@@ -13518,6 +14581,7 @@ app.get('/api/admin/transactions', authMiddleware, adminMiddleware, async (req, 
       refunds,
       fireRewards,
       referrals,
+      giftsAsDeposit, giftsAsDepositCount, mergedBonus, mergedBonusCount, // #129 (#222)
       netBalance: deposits - withdrawals,
       totalTransactions: totalAll
     };
@@ -14861,13 +15925,13 @@ async function _applyStoryBonusOnDeposit(ctx) {
     if (!(bono > 0)) { await _revertStoryBonus(user.id, claim); out.status = 'failed'; return out; }
     await new Promise(r => setTimeout(r, 700));
     // Una excepción acá = no se sabe si salió → se trata como AMBIGUO (no se libera).
-    const res = await jugaygana.creditUserBalanceVerified(user.username, bono, user.jugayganaUserId || null)
+    const res = await plat.creditUserBalanceVerified(user.username, bono, user.jugayganaUserId || null, { reference: (ctx.refBase || depositTxId || movementId) ? `vip-story-${ctx.refBase || depositTxId || movementId}` : null, description: `BONO automático de la carga — +${claim.pct}% reclamado desde una historia`, rolloverFlow: 'bonoAuto' }) // #129
       .catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
     if (res && res.success) {
       out.status = 'applied'; out.applied = true; out.amount = bono;
       out.txId = (res.data && (res.data.transfer_id || res.data.transferId)) || null;
       await _recordAppliedBonusTx({ user, kind: 'story_bonus', pct: claim.pct, label: claim.label, depositAmount: amount, bonusAmount: bono,
-        depositTxId, transactionId: out.txId, adminUsername: usedBy, adminRole: admin ? admin.role : 'system', movementId });
+        depositTxId, transactionId: out.txId, adminUsername: usedBy, adminRole: admin ? admin.role : 'system', movementId, giftMeta: _giftMetaFields(res) }); // #129b: el monto contable es `bono` (el pedido), nunca `res.mergedTotal`
       try { if (claim.storyId) await Story.updateOne({ id: claim.storyId }, { $inc: { bonusUses: 1, bonusUsedTotal: bono, bonusDepositTotal: Math.round(Number(amount) || 0) } }); } catch (_) {}
       await _emitAdminOnlyChatNote(user.id, user.username,
         `📽️ BONO DE HISTORIA aplicado en esta carga${hg ? ' (hgcash)' : ''}: +${claim.pct}%${capNote} = $${bono.toLocaleString('es-AR')} (${claim.label}). El bono quedó USADO. No hay que marcar nada.`).catch(() => {});
@@ -16911,12 +17975,16 @@ app.post('/api/admin/hgcash/app-bonus', authMiddleware, adminMiddleware, async (
 // #127 Config del BONO GENERAL DE CARGA (COMANDOS; GET staff, POST solo admin general). Réplica #267/#268 de BUFFALOGIROX sin
 // rollover (JUGAYGANA no lo tiene).
 function _generalBonusPublic(c) {
-  return { enabled: c.enabled, active: c.active, pct: c.pct, capArs: c.capArs, excessPct: c.excessPct, untilDate: c.untilDate, maxBalanceArs: c.maxBalanceArs,
+  return { enabled: c.enabled, active: c.active, pct: c.pct, capArs: c.capArs, excessPct: c.excessPct, untilDate: c.untilDate, rolloverX: c.rolloverX, maxBalanceArs: c.maxBalanceArs,
     expired: c.enabled && !c.active && !!c.untilMs && Date.now() >= c.untilMs, text: _generalBonusRuleText(c) };
+}
+// #129b (#224 de la fuente): rollover del flujo 'bonoAuto' (el que se usa si el bono general no tiene uno propio). Solo jugaygana.io.
+async function _generalBonusFlowRollover() {
+  try { const r = await getGiftRollover(); const f = r.flows.find((x) => x.key === 'bonoAuto'); return f ? f.effective : null; } catch (_) { return null; }
 }
 app.get('/api/admin/general-deposit-bonus', authMiddleware, adminMiddleware, async (req, res) => {
   try {
-    res.json(_generalBonusPublic(await getGeneralDepositBonusConfig()));
+    res.json({ ..._generalBonusPublic(await getGeneralDepositBonusConfig()), flowRollover: await _generalBonusFlowRollover(), rolloverOptions: bonusRollover.BONUS_ROLLOVER_OPTIONS.slice() });
   } catch (e) { res.status(500).json({ error: 'Error del servidor' }); }
 });
 app.post('/api/admin/general-deposit-bonus', authMiddleware, adminMiddleware, async (req, res) => {
@@ -16927,9 +17995,9 @@ app.post('/api/admin/general-deposit-bonus', authMiddleware, adminMiddleware, as
     // no se mira ni se valida). Así un % o tope fuera de rango en la card no impide cortar un bono que regala plata real.
     if (b.enabled !== true) {
       const cur = await getGeneralDepositBonusConfig();
-      await setConfig('generalDepositBonus', { enabled: false, pct: cur.pct, capArs: cur.capArs, excessPct: cur.excessPct, untilDate: cur.untilDate || null, maxBalanceArs: cur.maxBalanceArs || 0 });
+      await setConfig('generalDepositBonus', { enabled: false, pct: cur.pct, capArs: cur.capArs, excessPct: cur.excessPct, untilDate: cur.untilDate || null, rolloverX: cur.rolloverX == null ? null : cur.rolloverX, maxBalanceArs: cur.maxBalanceArs || 0 });
       logger.info(`[bono-general] OFF (se conserva ${cur.pct}% hasta $${cur.capArs} + ${cur.excessPct}% del resto · hasta ${cur.untilDate || '-'}) (por ${req.user.username})`);
-      return res.json({ success: true, ..._generalBonusPublic(await getGeneralDepositBonusConfig()) });
+      return res.json({ success: true, ..._generalBonusPublic(await getGeneralDepositBonusConfig()), flowRollover: await _generalBonusFlowRollover() });
     }
     const pct = Math.round(Number(b.pct));
     const capArs = Math.round(Number(b.capArs) || 0), excessPct = Math.round(Number(b.excessPct) || 0);
@@ -16944,9 +18012,16 @@ app.post('/api/admin/general-deposit-bonus', authMiddleware, adminMiddleware, as
     if (enabled && !untilMs) return res.status(400).json({ error: 'Poné hasta qué día vale el bono (obligatorio para activarlo).' });
     if (enabled && untilMs <= Date.now()) return res.status(400).json({ error: 'Esa fecha ya pasó: elegí hoy o un día futuro.' });
     if (enabled && untilMs > Date.now() + 92 * 24 * 3600 * 1000) return res.status(400).json({ error: 'La fecha de fin no puede ser a más de 3 meses.' });
-    await setConfig('generalDepositBonus', { enabled, pct, capArs, excessPct, untilDate: untilMs ? untilDate : null, maxBalanceArs });
-    logger.info(`[bono-general] ${enabled ? 'ON' : 'OFF'} · ${pct}% hasta $${capArs} + ${excessPct}% del resto · hasta ${untilDate || '-'} · saldo máx ${maxBalanceArs > 0 ? '$' + maxBalanceArs : 'no se mira'} (por ${req.user.username})`);
-    res.json({ success: true, ..._generalBonusPublic(await getGeneralDepositBonusConfig()) });
+    // #129b: rollover propio (solo jugaygana.io). Vacío / null = el del flujo 'bonoAuto'. Solo los valores del panel de rollover; al
+    // acreditar se ajusta al permitido por jugaygana.io (no hace falta consultarla acá).
+    let rolloverX = null;
+    if (b.rolloverX !== null && b.rolloverX !== undefined && String(b.rolloverX).trim() !== '') {
+      rolloverX = Math.round(Number(b.rolloverX));
+      if (!bonusRollover.BONUS_ROLLOVER_OPTIONS.includes(rolloverX)) return res.status(400).json({ error: `Rollover inválido. Opciones: ${bonusRollover.BONUS_ROLLOVER_OPTIONS.join(', ')} (vacío = el de los bonos automáticos de la carga).` });
+    }
+    await setConfig('generalDepositBonus', { enabled, pct, capArs, excessPct, untilDate: untilMs ? untilDate : null, rolloverX, maxBalanceArs });
+    logger.info(`[bono-general] ${enabled ? 'ON' : 'OFF'} · ${pct}% hasta $${capArs} + ${excessPct}% del resto · hasta ${untilDate || '-'} · rollover ${rolloverX == null ? 'bonoAuto' : 'x' + rolloverX} · saldo máx ${maxBalanceArs > 0 ? '$' + maxBalanceArs : 'no se mira'} (por ${req.user.username})`);
+    res.json({ success: true, ..._generalBonusPublic(await getGeneralDepositBonusConfig()), flowRollover: await _generalBonusFlowRollover() });
   } catch (e) { logger.error(`[bono-general] guardar: ${e.message}`); res.status(500).json({ error: 'Error del servidor' }); }
 });
 
@@ -17332,8 +18407,19 @@ async function _deductChipsAtConfirm(payout, agentUser) {
   const jgId = (user && user.jugayganaUserId) || null;
 
   // 1) Saldo actual del cliente.
-  const balRes = await jugayganaMovements.getUserBalance(payout.username);
-  const avail = (balRes && balRes.success) ? (Number(balRes.balance) || 0) : null;
+  const balRes = await plat.getUserBalance(payout.username); // #129 (#197): saldo de la plataforma de ESE usuario
+  // #129 (#201): cuenta MUDÁNDOSE → su plata está en tránsito entre plataformas: lo "disponible" da 0 y se cancelaría
+  // el retiro como "saldo insuficiente" (y se le cerraría el chat). No se descuenta ni se cancela: reintentar.
+  if (balRes && balRes.migrating) {
+    await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'failed', error: 'La cuenta del cliente se está mudando de plataforma: reintentar en un minuto' } });
+    await _emitAdminOnlyChatNote(payout.userId, payout.username, `🚚 La cuenta de este cliente se está mudando a jugaygana.io en este momento. NO se descontó ni se pagó nada. Reintentá el pago en un minuto.`);
+    return { ok: false, error: 'La cuenta del cliente se está mudando de plataforma. No se descontó ni se pagó nada. Reintentá en un minuto.' };
+  }
+  // #129 (#197): `avail` = lo RETIRABLE (en la plataforma nueva, con rollover, puede ser menos que el
+  // saldo); `balBefore` = saldo total, para comparar contra el saldo de después (anti-fantasma).
+  // Para un usuario de la JUGAYGANA vieja las dos cosas son su saldo, igual que antes.
+  const avail = (balRes && balRes.success) ? (Number(plat.withdrawable(balRes)) || 0) : null;
+  const balBefore = (balRes && balRes.success) ? (Number(balRes.balance) || 0) : null;
   if (avail === null) {
     await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'failed', error: 'No se pudo leer el saldo para descontar' } });
     await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ No se pudo leer el saldo del cliente para descontar $${amt.toLocaleString('es-AR')}. Reintentá en unos minutos.`);
@@ -17347,21 +18433,46 @@ async function _deductChipsAtConfirm(payout, agentUser) {
     return { ok: false, insufficient: true, balance: avail };
   }
   // 3) Descontar en JUGAYGANA.
-  const w = await jugaygana.withdrawFromUser(payout.username, amt, `Retiro confirmado - ${payout.username}`);
+  // #129 (#197): por la fachada, con reference ESTABLE (mismo payout = misma reference: en jugaygana.io un reintento no
+  // descuenta dos veces). El 4º parámetro va en null a propósito: en la JUGAYGANA vieja el retiro sigue buscando al
+  // usuario por nombre, exactamente como antes de la mudanza.
+  const w = await plat.withdrawFromUser(payout.username, amt, `Retiro confirmado - ${payout.username}`, null, { reference: `vip-payout-${payout.id}` });
+  if (w && !w.success && !w.ambiguous && w.platform === 'partner' && (w.code === 'insufficient_funds' || w.code === 'rollover_locked')) {
+    // jugaygana.io rechazó por fondos / rollover (lo retirable cambió entre la lectura y el descuento).
+    await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'cancelled', error: 'Saldo insuficiente al confirmar (rechazado por la plataforma)', balanceBefore: avail, debitConfirmed: false } });
+    await _notifyInsufficientAndCloseChat(payout, avail != null ? avail : 0, agentUser);
+    await _emitAdminOnlyChatNote(payout.userId, payout.username, `❌ Retiro de $${amt.toLocaleString('es-AR')} NO pagado: la plataforma rechazó el descuento por saldo insuficiente. Se avisó al cliente y se cerró el chat para que solicite de nuevo.`);
+    return { ok: false, insufficient: true, balance: avail != null ? avail : 0 };
+  }
+  if (w && w.ambiguous) {
+    // #129 (#151 del gemelo): el descuento puede haberse hecho. NO reintentar a ciegas.
+    await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'failed', error: 'AMBIGUO: verificar en la plataforma si se descontó', balanceBefore: avail, debitConfirmed: false } });
+    await _alertMoneyAmbiguous('Descuento de retiro', payout.userId, payout.username, amt, w.error);
+    return { ok: false, error: 'La plataforma no confirmó el descuento y no se pudo verificar por saldo. NO reintentes: verificá si el saldo bajó antes de pagar.' };
+  }
   if (!w || !w.success) {
-    await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'failed', error: 'No se pudo descontar: ' + ((w && w.error) || '') } });
-    await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ No se pudo descontar las fichas ($${amt.toLocaleString('es-AR')}) en JUGAYGANA: ${(w && w.error) || 's/detalle'}. Reintentá.`);
-    return { ok: false, error: 'No se pudo descontar las fichas: ' + ((w && w.error) || '') };
+    await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'failed', error: 'No se pudo descontar: ' + jugaygana.errToString((w && w.error) || '') } });
+    await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ No se pudo descontar las fichas ($${amt.toLocaleString('es-AR')}) en ${(balRes && balRes.platform === 'partner') ? 'jugaygana.io' : 'JUGAYGANA'}: ${jugaygana.errToString((w && w.error) || 's/detalle')}. Reintentá.`);
+    return { ok: false, error: 'No se pudo descontar las fichas: ' + jugaygana.errToString((w && w.error) || '') };
   }
   // 4) Verificar el descuento (anti-fantasma): el saldo tiene que haber bajado.
   let after = null, deducted = false;
   try {
-    const a = await jugayganaMovements.getUserBalanceWithRetry(payout.username);
-    if (a && a.success) { after = Number(a.balance) || 0; deducted = (avail - after) >= (amt - 1); }
+    const a = await plat.getUserBalanceWithRetry(payout.username, { rawDuringWithdraw: true }); // #129d: si justo se está mudando, la lectura REAL de la vieja (no el monto del libro)
+    if (a && a.success) { after = Number(a.balance) || 0; deducted = (balBefore - after) >= (amt - 1); }
   } catch (_) {}
+  // #129 (#197): en la plataforma nueva, `duplicate` = ese descuento (misma reference = mismo payout)
+  // YA estaba hecho de un intento anterior: es la confirmación, aunque el saldo no baje ahora.
+  if (!deducted && w.success && w.duplicate === true) deducted = true;
+  // #129c: para un MUDADO la respuesta OK de jugaygana.io YA es la confirmación del descuento (la API contesta con
+  // el movimiento hecho; no hay "retiro fantasma" como en la vieja). Sin esto, si la lectura de saldo posterior
+  // fallaba —o el cliente ganaba una apuesta entre las dos lecturas— el pago quedaba "Descuento no confirmado" con
+  // las fichas YA descontadas, y el reintento lo cancelaba por saldo insuficiente. Solo plataforma nueva: en la
+  // JUGAYGANA vieja el anti-fantasma por saldo sigue igual.
+  if (!deducted && w.success && w.platform === 'partner') deducted = true;
   if (!deducted) {
     await PendingPayout.updateOne({ id: payout.id }, { $set: { status: 'failed', balanceBefore: avail, balanceAfter: after, debitConfirmed: false, error: 'Descuento no confirmado' } });
-    await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ El descuento de $${amt.toLocaleString('es-AR')} NO se pudo confirmar (saldo antes $${avail.toLocaleString('es-AR')} → después ${after == null ? '¿?' : '$' + Number(after).toLocaleString('es-AR')}). Verificá en JUGAYGANA antes de pagar manual. NO devuelvas a ciegas.`);
+    await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ El descuento de $${amt.toLocaleString('es-AR')} NO se pudo confirmar (saldo antes $${avail.toLocaleString('es-AR')} → después ${after == null ? '¿?' : '$' + Number(after).toLocaleString('es-AR')}). Verificá en ${(balRes && balRes.platform === 'partner') ? 'jugaygana.io' : 'JUGAYGANA'} antes de pagar manual. NO devuelvas a ciegas.`);
     return { ok: false, error: 'No se pudo confirmar el descuento. Revisá el saldo en JUGAYGANA.' };
   }
   // 5) Descuento confirmado → registrar Transaction + marcar el payout.
@@ -17976,18 +19087,26 @@ app.post('/api/admin/payouts/:id/cancel', authMiddleware, withdrawerMiddleware, 
       if (payout.debitConfirmed === true) {
         const user = await User.findOne({ id: payout.userId });
         const jgId = (user && user.jugayganaUserId) || null;
-        let ok = false, data = null;
-        try { const r = await jugaygana.depositToUser(payout.username, W, 'Devolución de retiro rechazado', jgId); if (r && r.success) { ok = true; data = r.data; } } catch (e) { logger.error(`[payout-cancel] devolución (deductAtPay) falló payout=${id}: ${e.message}`); }
+        let ok = false, data = null, _rfAmb = null, _rfMig = false; // #129: réplica #197/#201 de AUTOREEMBOLSOSjygactivo en esta ruta (devoluciones por la fachada, con reference estable y sin mudar al usuario)
+        try { const r = await plat.depositToUser(payout.username, W, 'Devolución de retiro rechazado', jgId, { reference: `vip-payoutref-${payout.id}`, noAutoMigrate: true }); if (r && r.success) { ok = true; data = r.data; } else if (r && r.ambiguous) _rfAmb = r.error || 'sin detalle'; else if (r && r.code === 'migrating') _rfMig = true; } catch (e) { logger.error(`[payout-cancel] devolución (deductAtPay) falló payout=${id}: ${e.message}`); }
         if (ok) {
           await PendingPayout.updateOne({ id }, { $set: { chipsReturned: true } });
           try {
             await Transaction.create({ id: uuidv4(), type: 'deposit', amount: W, username: payout.username, userId: payout.userId, description: 'Devolución de retiro rechazado', adminId: req.user.userId, adminUsername: req.user.username, adminRole: req.user.role, transactionId: data?.transfer_id || data?.transferId, metadata: { source: 'payout_refund', refundKind: 'chips', payoutId: payout.id }, timestamp: new Date() });
           } catch (_) {}
-          try { const balRes = await jugayganaMovements.getUserBalanceWithRetry(payout.username); const uSock = connectedUsers.get(payout.userId); if (uSock && balRes.success) uSock.emit('balance_updated', { balance: balRes.balance }); } catch (_) {}
+          try { const balRes = await plat.getUserBalanceWithRetry(payout.username); const uSock = connectedUsers.get(payout.userId); if (uSock && balRes.success) uSock.emit('balance_updated', { balance: balRes.balance }); } catch (_) {}
           await _emitAdminOnlyChatNote(payout.userId, payout.username, `↩️ Retiro RECHAZADO: se devolvió $${W.toLocaleString('es-AR')} en fichas (el pago había fallado tras descontar).`);
           return res.json({ success: true, chipsReturned: true });
         }
-        await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ Retiro rechazado: NO se pudo devolver $${W.toLocaleString('es-AR')} en fichas. Completalo a mano.`);
+        // #201: "completalo a mano" a ciegas duplicaba una devolución dudosa que sí había entrado.
+        if (_rfAmb) {
+          await _alertMoneyAmbiguous('Devolución de retiro rechazado', payout.userId, payout.username, W, _rfAmb);
+          await _emitAdminOnlyChatNote(payout.userId, payout.username, `🛑 Retiro rechazado: la devolución de $${W.toLocaleString('es-AR')} quedó DUDOSA (la plataforma no confirmó). NO la repitas a ciegas: mirá el saldo del cliente y devolvé a mano SOLO si no entró.`);
+        } else if (_rfMig) {
+          await _emitAdminOnlyChatNote(payout.userId, payout.username, `🚚 Retiro rechazado: la cuenta del cliente se está mudando a jugaygana.io y la devolución de $${W.toLocaleString('es-AR')} NO se hizo (no se movió nada). Devolvela a mano en un minuto, cuando termine la mudanza.`);
+        } else {
+          await _emitAdminOnlyChatNote(payout.userId, payout.username, `⚠️ Retiro rechazado: NO se pudo devolver $${W.toLocaleString('es-AR')} en fichas. Completalo a mano.`);
+        }
         return res.json({ success: true, chipsReturned: false });
       }
       // No se había descontado nada → nada que devolver.
@@ -18058,14 +19177,17 @@ app.post('/api/admin/payouts/:id/cancel', authMiddleware, withdrawerMiddleware, 
 
     let chipsOk = chipsPart <= 0; // sin parte de fichas → ya "ok"
     let bonusOk = bonusPart <= 0; // sin parte de bonus  → ya "ok"
+    let _rfAmb2 = null, _rfMig2 = false; // #201
     try {
       if (chipsPart > 0) {
-        const r = await jugaygana.depositToUser(payout.username, chipsPart, 'Devolución de retiro rechazado (fichas)', jgId);
+        const r = await plat.depositToUser(payout.username, chipsPart, 'Devolución de retiro rechazado (fichas)', jgId, { reference: `vip-payoutref-${payout.id}-chips`, noAutoMigrate: true });
         if (r && r.success) { chipsOk = true; await mkRefundTx(chipsPart, 'chips', r.data); }
+        else if (r && r.ambiguous) _rfAmb2 = r.error || 'sin detalle'; else if (r && r.code === 'migrating') _rfMig2 = true;
       }
       if (bonusPart > 0) {
-        const r = await jugaygana.creditUserBalance(payout.username, bonusPart, jgId);
+        const r = await plat.creditUserBalance(payout.username, bonusPart, jgId, { reference: `vip-payoutref-${payout.id}-bonus`, description: 'DEVOLUCIÓN de retiro rechazado — parte del retiro que era bono (no es un regalo nuevo)', ignoreGlobalRollover: true });
         if (r && r.success) { bonusOk = true; await mkRefundTx(bonusPart, 'bonus', r.data); }
+        else if (r && r.ambiguous) _rfAmb2 = r.error || 'sin detalle'; else if (r && r.code === 'migrating') _rfMig2 = true;
       }
     } catch (e) {
       logger.error(`[payout-cancel] devolución falló payout=${id}: ${e.message}`);
@@ -18075,7 +19197,7 @@ app.post('/api/admin/payouts/:id/cancel', authMiddleware, withdrawerMiddleware, 
     if (refunded) {
       await PendingPayout.updateOne({ id }, { $set: { chipsReturned: true } });
       try {
-        const balRes = await jugayganaMovements.getUserBalanceWithRetry(payout.username);
+        const balRes = await plat.getUserBalanceWithRetry(payout.username);
         const uSock = connectedUsers.get(payout.userId);
         if (uSock && balRes.success) uSock.emit('balance_updated', { balance: balRes.balance });
       } catch (_) {}
@@ -18089,8 +19211,12 @@ app.post('/api/admin/payouts/:id/cancel', authMiddleware, withdrawerMiddleware, 
       const faltan = [];
       if (!chipsOk && chipsPart > 0) faltan.push(`$${chipsPart.toLocaleString('es-AR')} en fichas`);
       if (!bonusOk && bonusPart > 0) faltan.push(`$${bonusPart.toLocaleString('es-AR')} como bonus`);
-      await _emitAdminOnlyChatNote(payout.userId, payout.username,
-        `⚠️ Retiro rechazado: NO se pudo devolver ${faltan.join(' + ')} (de $${W.toLocaleString('es-AR')}). Completalo a mano.`);
+      if (_rfAmb2) await _alertMoneyAmbiguous('Devolución de retiro rechazado', payout.userId, payout.username, W, _rfAmb2).catch(() => {});
+      await _emitAdminOnlyChatNote(payout.userId, payout.username, _rfAmb2
+        ? `🛑 Retiro rechazado: la devolución de ${faltan.join(' + ')} (de $${W.toLocaleString('es-AR')}) quedó DUDOSA (la plataforma no confirmó). NO la repitas a ciegas: mirá el saldo del cliente y devolvé a mano SOLO lo que no entró.`
+        : _rfMig2
+        ? `🚚 Retiro rechazado: la cuenta del cliente se está mudando a jugaygana.io y NO se devolvió ${faltan.join(' + ')} (no se movió nada). Devolvelo a mano en un minuto, cuando termine la mudanza.`
+        : `⚠️ Retiro rechazado: NO se pudo devolver ${faltan.join(' + ')} (de $${W.toLocaleString('es-AR')}). Completalo a mano.`);
     }
     res.json({ success: true, chipsReturned: refunded });
   } catch (error) {
@@ -18288,7 +19414,7 @@ app.get('/api/admin/users', authMiddleware, adminMiddleware, async (req, res) =>
     // GET /api/users/:userId (viewUser/loadUserInfo). Antes viajaba el doc entero
     // (fcmTokens, tagHistory, withdrawalAccount, acquisitionUtm, adminNotes…).
     // ⚠️ Si se agrega una columna nueva a la tabla del panel: sumar el campo acá.
-    const USERS_LIST_FIELDS = 'id username tags accountNumber email phone role balance isActive isBlocked blockReason lastLogin createdAt notificationPlan notifMonthlyCounts phoneVerified loginWithoutPassword';
+    const USERS_LIST_FIELDS = 'id username tags accountNumber email phone role balance isActive isBlocked blockReason lastLogin createdAt notificationPlan notifMonthlyCounts phoneVerified loginWithoutPassword platform platformMigrating platformMigratedAt'; // #129 (#199): recuadro MUDADO
     const users = await User.find(query)
       .select(USERS_LIST_FIELDS)
       .sort({ role: 1, username: 1 })
@@ -18377,6 +19503,11 @@ app.post('/api/admin/users', authMiddleware, adminMiddleware, async (req, res) =
     
     if (!username || !password) {
       return res.status(400).json({ error: 'Usuario y contraseña requeridos' });
+    }
+    // #129d (M3): mismo formato que exigen el registro y las demás altas (letras, números, punto, guion y guion bajo; 3 a 30).
+    // Sin esto, un nombre con comillas creado desde el panel terminaba como código en los botones de las tablas (XSS).
+    if (!validateUsername(username)) {
+      return res.status(400).json({ error: 'Nombre de usuario inválido: de 3 a 30 caracteres, solo letras, números, punto, guion y guion bajo.' });
     }
     
     if (password.length < 6) {
@@ -18709,9 +19840,12 @@ async function _referralNetwinMonth(u, range) {
   let ggr = null;
   try {
     let jgId = u.jugayganaUserId || null;
-    if (!jgId) { try { jgId = await resolveJugayganaUserId(u.id, u.username); } catch (_) {} }
-    if (jgId) {
-      const r = await referralRevenueService.getUserNetwinForDateRange(u.username, jgId, range.from, range.to, 'ref-dashboard');
+    // #129d (B8): el id de la vieja se resuelve IGUAL que en los reclamos (`_refundJgId`): un MUDADO sin id guardado se busca por
+    // nombre (antes acá no se buscaba y su tramo de la vieja no se sumaba); un NACIDO en jugaygana.io no se busca nunca.
+    if (!jgId) { try { jgId = await _refundJgId(u.id, u.username); } catch (_) {} }
+    const isP = !jgId && (await _isPartnerUser(u.id, u)); // #129b: nacido en jugaygana.io ⇒ sin id de la vieja, se lee igual
+    if (jgId || isP) {
+      const r = await plat.getUserNetwinForDateRange(u.username, jgId, range.from, range.to, 'ref-dashboard'); // #129 (#197)
       if (r && r.success) ggr = Number(r.totalGgr) || 0;
     }
   } catch (_) {}
@@ -19081,7 +20215,8 @@ async function _recordAppliedBonusTx(o) {
       description: k.desc,
       adminUsername: o.adminUsername || 'auto', adminRole: o.adminRole || 'system',
       transactionId: o.transactionId || null,
-      metadata: Object.assign({ source: k.source, appliedOnDeposit: true, depositTxId: o.depositTxId || null, depositAmount: amt, pct: Number(o.pct) || 0, label: o.label || null }, o.movementId ? { movementId: o.movementId } : {}),
+      // #129b: `o.giftMeta` = `_giftMetaFields(resultado)` (solo trae algo si el regalo entró en jugaygana.io como apuesta / depósito / unificado)
+      metadata: Object.assign({ source: k.source, appliedOnDeposit: true, depositTxId: o.depositTxId || null, depositAmount: amt, pct: Number(o.pct) || 0, label: o.label || null }, o.movementId ? { movementId: o.movementId } : {}, (o.giftMeta && typeof o.giftMeta === 'object') ? o.giftMeta : {}),
       timestamp: new Date()
     });
   } catch (e) {
@@ -19117,13 +20252,13 @@ async function _applyDailyRoulettePctOnDeposit(ctx) {
     }
     await new Promise(r => setTimeout(r, 700));
     // Una excepción acá = no se sabe si salió → se trata como AMBIGUO (no se libera).
-    const res = await jugaygana.creditUserBalanceVerified(user.username, bono, user.jugayganaUserId || null)
+    const res = await plat.creditUserBalanceVerified(user.username, bono, user.jugayganaUserId || null, { reference: (ctx.refBase || depositTxId || movementId) ? `vip-rpct-${ctx.refBase || depositTxId || movementId}` : null, description: `BONO automático de la carga — +${claim.pct}% ganado en la ruleta diaria`, rolloverFlow: 'bonoAuto' }) // #129
       .catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
     if (res && res.success) {
       out.status = 'applied'; out.applied = true; out.amount = bono;
       out.txId = (res.data && (res.data.transfer_id || res.data.transferId)) || null;
       await _recordAppliedBonusTx({ user, kind: 'daily_roulette', pct: claim.pct, label: claim.label, depositAmount: amount, bonusAmount: bono,
-        depositTxId, transactionId: out.txId, adminUsername: usedBy, adminRole: admin ? admin.role : 'system', movementId });
+        depositTxId, transactionId: out.txId, adminUsername: usedBy, adminRole: admin ? admin.role : 'system', movementId, giftMeta: _giftMetaFields(res) }); // #129b: el monto contable es `bono` (el pedido), nunca `res.mergedTotal`
       await _markDailySpinPctUsed(user.id, { usedBy, depositAmount: amount, bonusAmount: bono, txId: out.txId });
       await _emitAdminOnlyChatNote(user.id, user.username,
         `🎰 RULETA DIARIA aplicada en esta carga${hg ? ' (hgcash)' : ''}: +${claim.pct}%${capNote} = $${bono.toLocaleString('es-AR')} (${claim.label}). El premio quedó USADO. No hay que marcar nada.`).catch(() => {});
@@ -19658,9 +20793,14 @@ app.post('/api/roulette/spin', authMiddleware, async (req, res) => {
     // Hay premio en SALDO → auto-credit JUGAYGANA (camino histórico de la ruleta).
     let credit;
     try {
-      credit = await jugaygana.creditUserBalance(username, prizeARS);
+      credit = await plat.creditUserBalance(username, prizeARS, null, { reference: `vip-roulette-${spinDoc.id}`, description: `REGALO — Premio de la ruleta diaria: ${pick.label || ''}`, rolloverFlow: 'roulette' }); // #129 (#197 reference estable · #205 · #222)
     } catch (e) {
       credit = { success: false, error: e.message };
+    }
+    if (credit && credit.ambiguous) {
+      // #129 (#151 del gemelo): el premio puede haber entrado (usuario en jugaygana.io, la plataforma no confirmó).
+      // creditError con prefijo VERIFICAR: el retry del panel lo bloquea salvo force.
+      await _alertMoneyAmbiguous('Premio ruleta diaria', spinDoc.userId, username, prizeARS, credit.error);
     }
     if (!credit || !credit.success) {
       // Marcamos credit_failed para retry manual desde panel admin.
@@ -19669,7 +20809,7 @@ app.post('/api/roulette/spin', authMiddleware, async (req, res) => {
         {
           $set: {
             status: 'credit_failed',
-            creditError: jugaygana.errToString((credit && credit.error) || 'unknown').slice(0, 300)
+            creditError: ((credit && credit.ambiguous) ? 'VERIFICAR: ' : '') + jugaygana.errToString((credit && credit.error) || 'unknown').slice(0, 280)
           },
           $inc: { creditAttempts: 1 }
         }
@@ -19697,7 +20837,7 @@ app.post('/api/roulette/spin', authMiddleware, async (req, res) => {
       id: uuidv4(), type: 'bonus', userId, username, amount: Number(prizeARS),
       description: `Ruleta diaria — premio en saldo (${pick.label})`,
       adminUsername: 'auto-roulette', adminRole: 'system', transactionId: txId,
-      metadata: { source: 'daily_roulette', spinId: spinDoc.id },
+      metadata: { source: 'daily_roulette', spinId: spinDoc.id, ..._giftMetaFields(credit) }, // #129 (#222)
       timestamp: new Date()
     }).catch((e) => logger.warn(`[ROULETTE] no se pudo guardar la Transaction del giro ${spinDoc.id}: ${e.message}`));
     logger.info(`[ROULETTE] ${username} → $${prizeARS} acreditado tx=${txId}`);
@@ -19708,7 +20848,8 @@ app.post('/api/roulette/spin', authMiddleware, async (req, res) => {
       prizeIndex,
       prize: {
         prizeARS, prizeLabel: pick.label, emoji: pick.emoji, type: 'cash',
-        status: 'credited', transactionId: txId
+        status: 'credited', transactionId: txId,
+        rolloverX: (credit && Number(credit.rolloverApplied)) || 0 // #129 (#205)
       }
     });
   } catch (err) {
@@ -19810,16 +20951,21 @@ app.post('/api/admin/roulette/:id/retry-credit', authMiddleware, adminMiddleware
     if (spin.status === 'credited') return res.json({ success: true, alreadyCredited: true });
     if (spin.prizeARS <= 0) return res.status(400).json({ error: 'Este spin no tiene premio.' });
 
+    // #129 (#151 del gemelo): si el crédito anterior quedó AMBIGUO, no reintentar sin confirmación explícita.
+    if (String(spin.creditError || '').startsWith('VERIFICAR') && !(req.body && req.body.force === true)) {
+      return res.status(409).json({ error: 'El crédito anterior quedó AMBIGUO (la plataforma no confirmó). Verificá en el historial del usuario si el premio YA entró; si NO entró, reintentá con force.', needsForce: true });
+    }
     let credit;
     try {
-      credit = await jugaygana.creditUserBalance(spin.username, spin.prizeARS);
+      credit = await plat.creditUserBalance(spin.username, spin.prizeARS, null, { reference: `vip-roulette-${spin.id}`, description: `REGALO — Premio de la ruleta diaria: ${spin.prizeLabel || ''}`, rolloverFlow: 'roulette' }); // #129 (#197): misma reference que el giro original → en jugaygana.io el reintento no duplica
     } catch (e) {
       credit = { success: false, error: e.message };
     }
+    if (credit && credit.ambiguous) await _alertMoneyAmbiguous('Premio ruleta diaria (reintento)', spin.userId, spin.username, spin.prizeARS, credit.error);
     if (!credit || !credit.success) {
       await DailyRouletteSpin.updateOne(
         { id: spin.id },
-        { $set: { creditError: String((credit && credit.error) || 'unknown').slice(0, 300) }, $inc: { creditAttempts: 1 } }
+        { $set: { creditError: ((credit && credit.ambiguous) ? 'VERIFICAR: ' : '') + jugaygana.errToString((credit && credit.error) || 'unknown').slice(0, 280) }, $inc: { creditAttempts: 1 } }
       );
       return res.status(503).json({ error: jugaygana.errToString((credit && credit.error) || 'Error acreditando') });
     }
@@ -19836,7 +20982,7 @@ app.post('/api/admin/roulette/:id/retry-credit', authMiddleware, adminMiddleware
           id: uuidv4(), type: 'bonus', userId: spin.userId, username: spin.username, amount: Number(spin.prizeARS),
           description: `Ruleta diaria — premio en saldo (${spin.prizeLabel || ('$' + spin.prizeARS)}) · reintento`,
           adminUsername: req.user.username || 'admin', adminRole: req.user.role || 'admin', transactionId: txId,
-          metadata: { source: 'daily_roulette', spinId: spin.id, retry: true },
+          metadata: { source: 'daily_roulette', spinId: spin.id, retry: true, ..._giftMetaFields(credit) }, // #129 (#222)
           timestamp: new Date()
         });
       }
@@ -20782,7 +21928,7 @@ async function _installBonusDeviceFree(user) {
 // mano). Devuelve { applied, amount, kind: 'install_100'|'app_20'|null, hasApp }.
 // preBalance = saldo ANTES de acreditar la carga (null si no se pudo leer): con
 // más de HGCASH_APP_BONUS_SKIP_BALANCE_ARS el 20% NO se da (skippedForBalance).
-async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
+async function _hgcashApplyAppBonus(user, amount, preBalance = null, refKey = null) {
   const out = { applied: false, amount: 0, kind: null, hasApp: false, noticeOk: false, skippedForBalance: false, preBalance: preBalance, cfg: HGCASH_APP_BONUS_DEFAULTS };
   let creditTried = false; // #127b: ya se pidió el crédito del bono a JUGAYGANA
   try {
@@ -20850,7 +21996,7 @@ async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
     // (misma causa documentada del bug "carga sí, bonus no" del flujo manual).
     await new Promise(r => setTimeout(r, 700));
     creditTried = true; // #127b: desde acá una excepción puede dejar el bono acreditado ⇒ el catch de abajo frena la cascada
-    const credit = await jugaygana.creditUserBalanceVerified(user.username, bonusAmount, user.jugayganaUserId || null).catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
+    const credit = await plat.creditUserBalanceVerified(user.username, bonusAmount, user.jugayganaUserId || null, { reference: refKey ? `vip-hgbono-${refKey}` : null, description: `BONO automático de la carga — ${pct}% por tener la app instalada (sobre una carga de $${Math.round(Number(amount) || 0).toLocaleString('es-AR')})`, rolloverFlow: 'bonoAuto' }).catch((e) => ({ success: false, ambiguous: true, error: e && e.message })); // #129 (#197 reference estable · #205 · #222)
     if (credit && credit.ambiguous) {
       // #151: el bono puede haber entrado. NO se devuelve el cupón (evita cobrarlo dos veces).
       // #127b: blockOthers ⇒ la cascada (ruleta → historia → lote) NO da otro bono en esta carga: una carga no puede
@@ -20896,7 +22042,7 @@ async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
       adminUsername: 'auto-hgcash',
       adminRole: 'system',
       transactionId: credit.data?.transfer_id || credit.data?.transferId,
-      metadata: { source: 'auto_hgcash_bonus', kind },
+      metadata: { source: 'auto_hgcash_bonus', kind, ..._giftMetaFields(credit) }, // #129 (#222)
       timestamp: new Date()
     });
 
@@ -20923,8 +22069,9 @@ async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
 // las 23:59:59 (hora argentina) de `untilDate` (máx. ~3 meses) y se apaga solo.
 // Diferencias con la fuente (1girox): acá el bono NO viaja dentro del depósito: es una operación de plata APARTE
 // (jugaygana.creditUserBalanceVerified, verifica por saldo y nunca reenvía a ciegas) que corre DESPUÉS de acreditar la carga.
-// No hay rollover (JUGAYGANA no tiene multiplicador en el crédito) ni límites fixed_min/fixed_max de bono, ni "carga duplicada"
-// devuelta por la plataforma: esas partes de la fuente (#267 rolloverX, #270 rango, #270b duplicate) NO aplican acá.
+// Para un usuario de la JUGAYGANA vieja no hay rollover (no tiene multiplicador en el crédito) ni límites fixed_min/fixed_max de
+// bono. Para un MUDADO a jugaygana.io SÍ (#129b: `rolloverX` propio y rango de bono en `_generalBonusPlan`; #129d: los mismos
+// límites en `_applyGeneralBonusOnDeposit` cuando la propia carga lo mudó). "Carga duplicada" (#270b de la fuente) no aplica.
 // "Va EL MAYOR": _generalBonusPlan compara el general contra el bono automático que esa carga iba a llevar (cascada de siempre:
 // [hgcash: bono app 100%/20%] → % de la ruleta → historia → lote) o contra el bonus que tipeó el cajero. Si el general es MAYOR
 // lo reemplaza y NINGÚN otro bono se reserva ni se consume (siguen vivos para la próxima carga); empate o menor ⇒ queda lo de antes.
@@ -20932,7 +22079,7 @@ async function _hgcashApplyAppBonus(user, amount, preBalance = null) {
 // Tope 30% de los bonos automáticos: el general queda EXENTO (como los lotes): lo configura a mano el admin general, con fecha de fin.
 // ============================================================================
 const GENERAL_BONUS_BALANCE_TIMEOUT_MS = 3000; // #268 de la fuente: lo máximo que la revisión de saldo puede demorar una carga
-const GENERAL_DEPOSIT_BONUS_DEFAULT = { enabled: false, pct: 20, capArs: 0, excessPct: 0, untilDate: null, untilMs: null, maxBalanceArs: 0 };
+const GENERAL_DEPOSIT_BONUS_DEFAULT = { enabled: false, pct: 20, capArs: 0, excessPct: 0, untilDate: null, untilMs: null, rolloverX: null, maxBalanceArs: 0 };
 function _generalBonusUntilMs(dateStr) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
   if (!m) return null;
@@ -20949,8 +22096,11 @@ async function getGeneralDepositBonusConfig() {
     if (raw && typeof raw === 'object') {
       const n = (v, def, max) => { const x = Math.round(Number(v)); return Number.isFinite(x) && x >= 0 && x <= max ? x : def; };
       const untilMs = _generalBonusUntilMs(raw.untilDate);
+      // #129b (#224 de AUTOREEMBOLSOS): rollover PROPIO del bono general (solo se aplica en jugaygana.io). null = el del flujo 'bonoAuto'.
+      const rx = (raw.rolloverX === null || raw.rolloverX === undefined || raw.rolloverX === '') ? null : Math.round(Number(raw.rolloverX));
       c = { enabled: raw.enabled === true, pct: n(raw.pct, d.pct, 200), capArs: n(raw.capArs, d.capArs, 100000000), excessPct: n(raw.excessPct, d.excessPct, 200),
-        maxBalanceArs: n(raw.maxBalanceArs, 0, 100000000), untilDate: untilMs ? String(raw.untilDate) : null, untilMs };
+        maxBalanceArs: n(raw.maxBalanceArs, 0, 100000000), untilDate: untilMs ? String(raw.untilDate) : null, untilMs,
+        rolloverX: (rx != null && bonusRollover.BONUS_ROLLOVER_OPTIONS.includes(rx)) ? rx : null };
     }
   } catch (_) {}
   c.active = c.enabled === true && c.pct > 0 && !!c.untilMs && Date.now() < c.untilMs;
@@ -21021,13 +22171,18 @@ async function _peekAutoBonusCompetitor(user, amount, origin) {
 // Decide ANTES de acreditar la carga si esta carga lleva el bono general. Nunca tira.
 // o = { origin:'manual'|'hgcash', agentBonus } → { active, win, amount, pct, rule, beat:{kind,amount}, skippedNote, uncheckedNote }.
 // Las notas internas las emite el LLAMADOR recién con la carga acreditada.
+// #129b (mudanza, lo de plataforma del #224 de AUTOREEMBOLSOS): para un MUDADO a jugaygana.io el saldo se lee por la fachada
+// (`plat.getUserBalance`; una cuenta MUDÁNDOSE cuenta como "sin revisar", nunca como $0), el bono respeta el mínimo / máximo de bono de
+// jugaygana.io (`bonus.fixed_min` / `fixed_max`: debajo del mínimo ⇒ sin general, `belowMinNote`; arriba del máximo ⇒ se recorta,
+// `clipNote`) y `rolloverX` = el rollover propio del bono general ajustado al permitido (null = el del flujo 'bonoAuto'). Para un
+// usuario de la JUGAYGANA vieja no hay límites ni rollover y el resultado es el de siempre.
 async function _generalBonusPlan(user, amount, o = {}) {
-  const out = { active: false, win: false, amount: 0, pct: 0, rule: '', beat: null, skippedNote: null, uncheckedNote: null };
+  const out = { active: false, win: false, amount: 0, pct: 0, rule: '', beat: null, skippedNote: null, uncheckedNote: null, belowMinNote: null, clipNote: null, rolloverX: null };
   try {
     const gb = await getGeneralDepositBonusConfig();
     if (!gb.active) return out;
     out.active = true; out.pct = gb.pct; out.rule = _generalBonusRuleText(gb);
-    const g = _generalBonusAmount(amount, gb);
+    let g = _generalBonusAmount(amount, gb);
     if (!(g > 0)) return out;
     out.amount = g;
     const agentBonus = Number(o.agentBonus) || 0;
@@ -21035,26 +22190,63 @@ async function _generalBonusPlan(user, amount, o = {}) {
     if (!beat) return out;
     out.beat = beat;
     if (!(g > beat.amount)) return out; // empate o menor ⇒ queda lo que ya había
+    // #129b: ¿está en jugaygana.io? (si el llamador no trajo el campo, se lee)
+    let isPartner = !!(user && user.platform === 'partner');
+    if (user && user.platform === undefined && user.id) { try { const pu = await User.findOne({ id: user.id }).select('platform').lean(); isPartner = !!(pu && pu.platform === 'partner'); } catch (_) {} }
+    const money = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('es-AR');
+    let pcfg = null;
+    out.partner = isPartner; // #129d (M2): con qué plataforma se armó el plan (la carga puede MUDAR al usuario: ver _applyGeneralBonusOnDeposit)
+    if (isPartner) {
+      // #270 de la fuente: fuera del rango de bono de jugaygana.io `creditGift` lo mandaría por otra vía (depósito o sin rollover).
+      // Config de la plataforma ilegible ⇒ se manda como está.
+      try { const pr = await girox.getPlatformConfig(); pcfg = (pr && pr.success && pr.config) || null; } catch (_) {}
+      const bR = pcfg && pcfg.bonus;
+      if (bR) {
+        const bMin = Number(bR.fixed_min) || 0, bMax = Number(bR.fixed_max) || 0;
+        if (bMin > 0 && g < bMin) {
+          out.belowMinNote = `🎉 Bono general: esta carga va SIN el ${gb.pct}% porque el bono (${money(g)}) es menor al mínimo de bono que acepta jugaygana.io (${money(bMin)}).`;
+          out.amount = 0;
+          return out;
+        }
+        if (bMax > 0 && g > bMax) {
+          if (!(bMax > beat.amount)) return out; // recortado ya no supera al otro bono ⇒ queda lo que ya había
+          out.clipNote = `🎉 Bono general: el ${gb.pct}% daba ${money(g)}, pero jugaygana.io acepta como máximo ${money(bMax)} de bono: se le dio ${money(bMax)}.`;
+          g = bMax; out.amount = g;
+        }
+      }
+    }
     // #268 de la fuente: con saldo máximo, el general solo va si el cliente tiene MENOS que ese saldo ANTES de esta carga.
     // Una sola lectura con tope de 3 s (owner: "que por revisar saldo no se demore"); sin respuesta a tiempo ⇒ va CON el bono y avisa.
     if (gb.maxBalanceArs > 0) {
-      let bal = null;
+      // #129b: por la FACHADA (usuario de la vieja ⇒ `jugayganaMovements.getUserBalance`, igual que antes; mudado ⇒ jugaygana.io). Un
+      // saldo que viene con `migrating:true` (cuenta mudándose: puede estar a mitad de camino) NO es confiable ⇒ "sin revisar".
+      let bal = null, migrating = false;
       try {
         const br = await Promise.race([
-          jugayganaMovements.getUserBalance(user.username).catch(() => null),
+          plat.getUserBalance(user.username).catch(() => null),
           new Promise((r) => setTimeout(() => r(null), GENERAL_BONUS_BALANCE_TIMEOUT_MS))
         ]);
-        if (br && br.success && br.balance != null && Number.isFinite(Number(br.balance))) bal = Number(br.balance);
+        if (br && br.migrating) migrating = true;
+        else if (br && br.success && br.balance != null && Number.isFinite(Number(br.balance))) bal = Number(br.balance);
       } catch (_) {}
       const lim = '$' + gb.maxBalanceArs.toLocaleString('es-AR');
       if (bal == null) {
-        out.uncheckedNote = `⚠️ Bono general: esta carga llevó el ${gb.pct}% SIN revisar el saldo del cliente (JUGAYGANA no respondió a tiempo o no informó el saldo). El bono solo corresponde con saldo menor a ${lim}: si querés, revisalo en JUGAYGANA.`;
-        logger.warn(`[bono-general] ${user.username}: saldo no leído a tiempo — se da el bono sin revisar`);
+        const pfN = isPartner ? 'jugaygana.io' : 'JUGAYGANA';
+        out.uncheckedNote = `⚠️ Bono general: esta carga llevó el ${gb.pct}% SIN revisar el saldo del cliente (${migrating ? 'la cuenta se está mudando de plataforma' : pfN + ' no respondió a tiempo o no informó el saldo'}). El bono solo corresponde con saldo menor a ${lim}: si querés, revisalo en ${migrating ? 'la plataforma' : pfN}.`;
+        logger.warn(`[bono-general] ${user.username}: saldo no leído${migrating ? ' (cuenta mudándose)' : ' a tiempo'} — se da el bono sin revisar`);
       } else if (bal >= gb.maxBalanceArs) {
         out.skippedNote = `🎉 Bono general: esta carga va SIN el ${gb.pct}% porque el cliente tenía $${Math.round(bal).toLocaleString('es-AR')} de saldo (el bono solo va con saldo menor a ${lim}).`;
         logger.info(`[bono-general] ${user.username}: sin bono general — saldo $${bal} ≥ $${gb.maxBalanceArs}`);
+        out.clipNote = null;
         return out;
       }
+    }
+    // #129b: rollover PROPIO del bono general, ajustado al permitido por jugaygana.io (el más cercano hacia arriba) para que nunca
+    // salga por otra vía por un multiplicador no permitido. null = el del flujo 'bonoAuto' (COMANDOS → Rollover de regalos y bonos).
+    // Solo viaja a jugaygana.io: para un usuario de la vieja la fachada lo ignora.
+    if (gb.rolloverX != null) {
+      const allowed = (isPartner && gb.rolloverX > 0 && pcfg && pcfg.bonus) ? pcfg.bonus.multipliers : null;
+      out.rolloverX = gb.rolloverX > 0 ? bonusRollover.resolveGlobalRollover({ enabled: true, x: gb.rolloverX }, allowed).effective : 0;
     }
     out.win = true;
     return out;
@@ -21064,6 +22256,33 @@ async function _generalBonusPlan(user, amount, o = {}) {
     return out;
   }
 }
+// #129d (B6): rastro DURABLE del bono general en la Transaction de la carga (`metadata.generalBonus = { status, amount, reference, at }`).
+// Antes, un bono general ambiguo o fallado solo dejaba una nota de chat (los mensajes vencen a los 3 días) y el log. En la carga
+// automática la Transaction ya existe; en la manual todavía no (se crea al final del request, que escribe el mismo campo): ahí esto
+// no matchea y no hace nada, salvo en el cierre tardío. `onlyIfSet` = solo si ya había un rastro (para no ensuciar las aplicadas).
+async function _generalBonusTrace(depositTxId, gb, onlyIfSet) {
+  if (!depositTxId) return;
+  try {
+    const f = { id: depositTxId, type: 'deposit', metadata: { $type: 'object' } };
+    if (onlyIfSet) f['metadata.generalBonus'] = { $exists: true };
+    await Transaction.updateOne(f, { $set: { 'metadata.generalBonus': Object.assign({ at: new Date() }, gb) } });
+  } catch (e) { logger.warn(`[bono-general] no se pudo anotar el rastro en la carga ${depositTxId}: ${e.message}`); }
+}
+// #129d (M2): límites de BONO de jugaygana.io para un bono general cuyo plan se armó cuando el usuario todavía estaba en la vieja.
+// Misma regla que `_generalBonusPlan` para un mudado: debajo de `bonus.fixed_min` ⇒ no va; arriba de `fixed_max` ⇒ se recorta; el
+// rollover propio se ajusta al multiplicador permitido. Config de la plataforma ilegible ⇒ se manda como está (igual que el plan).
+async function _generalBonusPartnerAdjust(bono, rolloverX) {
+  const out = { amount: bono, rolloverX: rolloverX, belowMin: false, min: 0 };
+  let pcfg = null;
+  try { const pr = await girox.getPlatformConfig(); pcfg = (pr && pr.success && pr.config) || null; } catch (_) {}
+  const bR = pcfg && pcfg.bonus;
+  if (!bR) return out;
+  const bMin = Number(bR.fixed_min) || 0, bMax = Number(bR.fixed_max) || 0;
+  if (bMin > 0 && bono < bMin) { out.belowMin = true; out.min = bMin; return out; }
+  if (bMax > 0 && bono > bMax) out.amount = Math.floor(bMax);
+  if (rolloverX != null && Number(rolloverX) > 0) out.rolloverX = bonusRollover.resolveGlobalRollover({ enabled: true, x: Number(rolloverX) }, bR.multipliers).effective;
+  return out;
+}
 // Acredita el bono general de una carga YA acreditada. No hay cupón que reservar (el general no se consume: es una regla, no un
 // premio del cliente) y cada carga llama UNA sola vez (en hgcash, además, el candado HgcashCharge impide cargar dos veces la misma
 // transferencia). Crédito VERIFICADO: AMBIGUO ⇒ alerta 🛑, jamás se reintenta; fallo LIMPIO ⇒ nota "aplicalo a mano". Nunca tira.
@@ -21072,19 +22291,51 @@ async function _generalBonusPlan(user, amount, o = {}) {
 async function _applyGeneralBonusOnDeposit(ctx) {
   const { user, amount, plan, origin, admin, movementId, depositTxId } = ctx;
   const hg = origin === 'hgcash';
-  const out = { applied: false, status: 'failed', pct: plan ? plan.pct : 0, amount: 0, txId: null };
+  const out = { applied: false, status: 'failed', pct: plan ? plan.pct : 0, amount: 0, txId: null, credit: null };
   try {
-    const bono = Math.floor(Number(plan && plan.amount) || 0);
+    let bono = Math.floor(Number(plan && plan.amount) || 0);
     if (!(bono > 0)) return out;
+    // #129d (M2): el plan se armó ANTES de la carga y la carga puede haber MUDADO al usuario a jugaygana.io. Si el plan era "de la
+    // vieja" y ahora está en la nueva, se aplican acá los límites que el plan no miró: mínimo / máximo de bono de jugaygana.io y
+    // el rollover ajustado al permitido (si no, `creditGift` lo mandaría por otra vía: depósito o sin rollover).
+    let planRollX = (plan && plan.rolloverX != null) ? plan.rolloverX : null;
+    if (plan && plan.partner !== true) {
+      let nowPartner = false;
+      try { const pu = await User.findOne({ id: user.id }).select('platform').lean(); nowPartner = !!(pu && pu.platform === 'partner'); } catch (_) {}
+      if (nowPartner) {
+        const adj = await _generalBonusPartnerAdjust(bono, planRollX);
+        const money = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('es-AR');
+        if (adj.belowMin) {
+          await _generalBonusTrace(depositTxId, { status: 'below_min', amount: bono, reference: null }); // B6: rastro en la carga
+          await _emitAdminOnlyChatNote(user.id, user.username, `🎉 Bono general: esta carga va SIN el ${plan.pct}% porque el cliente se mudó a jugaygana.io con esta carga y el bono (${money(bono)}) es menor al mínimo de bono que acepta jugaygana.io (${money(adj.min)}).`).catch(() => {});
+          logger.info(`[bono-general] ${user.username}: mudado con la carga — bono $${bono} menor al mínimo de jugaygana.io ($${adj.min}), no se da`);
+          return out;
+        }
+        if (adj.amount < bono) {
+          await _emitAdminOnlyChatNote(user.id, user.username, `🎉 Bono general: el ${plan.pct}% daba ${money(bono)}, pero el cliente se mudó a jugaygana.io con esta carga y ahí el máximo de bono es ${money(adj.amount)}: se le da ${money(adj.amount)}.`).catch(() => {});
+          bono = adj.amount;
+        }
+        planRollX = adj.rolloverX;
+      }
+    }
     await new Promise(r => setTimeout(r, 700)); // pausa anti rate-limit entre la carga y el bono (bug "carga sí, bonus no")
     // Una excepción acá = no se sabe si salió → se trata como AMBIGUO.
-    const res = await jugaygana.creditUserBalanceVerified(user.username, bono, user.jugayganaUserId || null)
+    // #129 por la fachada · #129b: descripción como la fuente (empieza por el TIPO) y rollover propio si el bono general lo tiene
+    // (`plan.rolloverX`, manda sobre el flujo). Todo eso solo viaja a jugaygana.io.
+    const _gRefBase = ctx.refBase || depositTxId || movementId; // #129d (B2): en la carga por banco, la llave de la transferencia (estable entre corridas)
+    const gOpts = { reference: _gRefBase ? `vip-genbono-${_gRefBase}` : null, rolloverFlow: 'bonoAuto',
+      description: `BONO general de carga — ${plan ? plan.pct : 0}% (${plan ? plan.rule : ''}) sobre una carga de $${Math.round(Number(amount) || 0).toLocaleString('es-AR')}${hg ? ' (carga automática)' : ''}` };
+    if (planRollX != null) gOpts.rolloverX = planRollX;
+    const res = await plat.creditUserBalanceVerified(user.username, bono, user.jugayganaUserId || null, gOpts)
       .catch((e) => ({ success: false, ambiguous: true, error: e && e.message }));
+    out.credit = res || null;
     if (res && res.success) {
+      // El monto contable es SIEMPRE el pedido (`bono`): `res.mergedTotal` (#222) es el bono unificado entero, nunca el del regalo.
       out.status = 'applied'; out.applied = true; out.amount = bono;
       out.txId = (res.data && (res.data.transfer_id || res.data.transferId)) || null;
+      await _generalBonusTrace(depositTxId, { status: 'applied', amount: bono, reference: gOpts.reference || null }, true); // #129d (B6): solo corrige un 'pending' anterior
       await _recordAppliedBonusTx({ user, kind: 'general_deposit', pct: plan.pct, label: plan.rule, depositAmount: amount, bonusAmount: bono,
-        depositTxId, transactionId: out.txId, adminUsername: admin && admin.username ? admin.username : 'auto-hgcash', adminRole: admin ? admin.role : 'system', movementId });
+        depositTxId, transactionId: out.txId, adminUsername: admin && admin.username ? admin.username : 'auto-hgcash', adminRole: admin ? admin.role : 'system', movementId, giftMeta: _giftMetaFields(res) });
       const beatTxt = plan.beat && plan.beat.kind
         ? ` Era mayor que ${plan.beat.kind === 'agent' ? `el bonus que pusiste a mano ($${Number(plan.beat.amount).toLocaleString('es-AR')}): va el general en su lugar` : `el otro bono automático (${({ app: 'bono por app', roulette: 'ruleta diaria', story: 'historia', lote: 'lote con regalo' })[plan.beat.kind] || plan.beat.kind}, $${Number(plan.beat.amount).toLocaleString('es-AR')}), que NO se usó y le queda para la próxima carga`}.`
         : '';
@@ -21093,11 +22344,14 @@ async function _applyGeneralBonusOnDeposit(ctx) {
       logger.info(`[bono-general] ${user.username} — ${plan.pct}% = $${bono} sobre $${amount} (${hg ? 'auto-hgcash' : (admin && admin.username)})`);
       return out;
     }
+    out.tried = bono; out.reference = gOpts.reference || null; // #129d (B6): lo que se intentó, para el rastro en la carga
     if (res && res.ambiguous) {
       out.status = 'ambiguous';
-      await _alertMoneyAmbiguous(`BONO GENERAL de carga +${plan.pct}%${hg ? ' (carga automática)' : ''}`, user.id, user.username, bono, res.error);
+      await _generalBonusTrace(depositTxId, { status: 'ambiguous', amount: bono, reference: gOpts.reference || null });
+      await _alertMoneyAmbiguous(`BONO GENERAL de carga +${plan.pct}%${hg ? ' (carga automática)' : ''}${gOpts.reference ? ` (ref ${gOpts.reference})` : ''}`, user.id, user.username, bono, res.error, res.platform);
       return out;
     }
+    await _generalBonusTrace(depositTxId, { status: 'failed', amount: bono, reference: gOpts.reference || null });
     const why = jugaygana.errToString((res && res.error) || 'sin respuesta');
     await _emitAdminOnlyChatNote(user.id, user.username,
       `⚠️ El BONO GENERAL de carga (+${plan.pct}%, $${bono.toLocaleString('es-AR')}) NO se pudo acreditar en esta carga (${why}). La carga SÍ entró. Si corresponde, aplicalo a mano con el botón Bonus.${plan.beat && plan.beat.kind && plan.beat.kind !== 'agent' ? ' El otro bono automático del cliente no se usó: sigue vivo.' : ''}`).catch(() => {});
@@ -21313,7 +22567,7 @@ async function _finishLoteBonusCredit(ctx, res, opts = {}) {
           adminId: admin ? admin.id : undefined,
           adminUsername: admin ? admin.username : 'auto-hgcash', adminRole: admin ? admin.role : 'system',
           transactionId: (res.data && (res.data.transfer_id || res.data.transferId)) || null,
-          metadata: Object.assign({ source: 'notif_batch_auto', promoBonusId: claim.id }, movementId ? { movementId } : {}),
+          metadata: Object.assign({ source: 'notif_batch_auto', promoBonusId: claim.id }, movementId ? { movementId } : {}, _giftMetaFields(res)), // #129 (#222)
           timestamp: new Date()
         });
       } catch (txErr) { logger.warn(`[lote-auto] no se pudo guardar la Transaction del bono de ${user.username}: ${txErr.message}`); }
@@ -21694,7 +22948,7 @@ async function _creditNotifBatchGift(uDoc, batch, opts = {}) {
   }
   let credit;
   try {
-    credit = await jugaygana.creditUserBalanceVerified(uDoc.username, batch.amount, uDoc.jugayganaUserId || null);
+    credit = await plat.creditUserBalanceVerified(uDoc.username, batch.amount, uDoc.jugayganaUserId || null, { reference: `vip-nbatch-${batch.id}-${uDoc.id}`, description: `REGALO — Fichas de regalo del lote de notificaciones${batch.name ? ` "${String(batch.name).slice(0, 80)}"` : ''}`, rolloverX: Math.max(0, Number(batch.rolloverX) || 0) }); // #129 (#197 reference estable · #205: el rollover propio del lote, el que se le avisó al cliente · #222)
   } catch (e) {
     // Excepción inesperada: no se sabe si el crédito salió → se trata como AMBIGUO
     // (la reserva del canje NO se libera; el agente verifica antes de acreditar a mano).
@@ -21712,7 +22966,7 @@ async function _creditNotifBatchGift(uDoc, batch, opts = {}) {
   await Transaction.create({
     id: uuidv4(), type: 'bonus', userId: uDoc.id, username: uDoc.username,
     amount: batch.amount, description: `Regalo por notificación — lote de ${batch.sentBy}${batch.name ? ' ("' + batch.name + '")' : ''}`,
-    transactionId: txId, metadata: { source: 'notif_batch', batchId: batch.id },
+    transactionId: txId, metadata: { source: 'notif_batch', batchId: batch.id, ..._giftMetaFields(credit) },
     timestamp: new Date()
   }).catch((e) => logger.warn(`[notif-batch] no se pudo guardar la Transaction: ${e.message}`));
   return { ok: true, txId };
@@ -22882,18 +24136,40 @@ async function _refundRemindPlan(kind, now) {
 // (referralRevenueService.getUserNetwinForDateRange → royalty-statistics, una llamada por jugador, en serie y con pausa), sólo
 // para quienes cargaron hace poco y no reclamaron ese período (tope 300 por pasada). Si la API falla para uno, ese se saltea.
 const REFUND_REMIND_MAX_LOOKUPS = 300;
+// #129b: ¿el usuario ya está en jugaygana.io? (`u` opcional: si ya trae `platform` no se lee la base). Ante un error dice que no.
+// #129c: id de la JUGAYGANA vieja para leer el netwin de un reembolso. Un jugador NACIDO en jugaygana.io (alta directa:
+// `platform:'partner'`, sin id guardado y `jugayganaSyncStatus:'not_applicable'`) no tiene cuenta en la vieja: NO se lo busca
+// ahí por nombre — además de ser una consulta de más, si en la vieja existe una cuenta AJENA con ese mismo nombre el
+// "backfill" le guardaría el id de otra persona y su reembolso sumaría lo jugado por ella. Para todos los demás (usuarios de
+// la vieja y mudados, con o sin id guardado) es exactamente `resolveJugayganaUserId` de siempre.
+async function _refundJgId(userId, username) {
+  try {
+    const d = await User.findOne({ id: userId }).select('platform jugayganaUserId jugayganaSyncStatus').lean();
+    if (d && d.platform === 'partner' && !d.jugayganaUserId && d.jugayganaSyncStatus === 'not_applicable') return null;
+  } catch (_) {}
+  return resolveJugayganaUserId(userId, username);
+}
+async function _isPartnerUser(userId, u) {
+  try {
+    if (u && u.platform !== undefined) return u.platform === 'partner';
+    const d = await User.findOne({ id: userId }).select('platform').lean();
+    return !!(d && d.platform === 'partner');
+  } catch (_) { return false; }
+}
 async function _refundRemindRun(kind, plan, now) {
   const from = new Date(plan.r.fromEpoch * 1000), to = new Date(plan.r.toEpoch * 1000);
   const ids = await Transaction.distinct('userId', Object.assign({ timestamp: { $gte: new Date(now.getTime() - plan.activeDays * 86400000) } }, SCHED_ADAPTER.realDepositMatch()));
-  const users = ids.length ? await User.find({ id: { $in: ids }, role: 'user', isActive: { $ne: false }, isBlocked: { $ne: true }, 'notifPrefs.level': { $ne: 'none' }, $or: [{ fcmToken: { $nin: [null, ''] } }, { 'fcmTokens.0': { $exists: true } }] }).select('id username jugayganaUserId').lean() : [];
+  const users = ids.length ? await User.find({ id: { $in: ids }, role: 'user', isActive: { $ne: false }, isBlocked: { $ne: true }, 'notifPrefs.level': { $ne: 'none' }, $or: [{ fcmToken: { $nin: [null, ''] } }, { 'fcmTokens.0': { $exists: true } }] }).select('id username jugayganaUserId platform').lean() : [];
   const claimed = new Set((await RefundClaim.find({ type: kind, periodKey: plan.periodKey, userId: { $in: users.map((u) => u.id) } }).select('userId').lean()).map((c) => c.userId));
   const cands = users.filter((u) => !claimed.has(u.id)).slice(0, REFUND_REMIND_MAX_LOOKUPS);
   const losers = []; let apiFails = 0;
   for (const u of cands) {
     try {
-      const jgId = u.jugayganaUserId || await resolveJugayganaUserId(u.id, u.username);
-      if (!jgId) { apiFails++; continue; }
-      const nr = await referralRevenueService.getUserNetwinForDateRange(u.username, jgId, from, to, 'refund-remind-' + kind);
+      // #129b: un jugador de jugaygana.io SIN id de la vieja (nacido allá) no se busca en JUGAYGANA: la fachada lo lee sin id.
+      const isP = u.platform === 'partner';
+      const jgId = u.jugayganaUserId || await _refundJgId(u.id, u.username); // #129d (B8): igual que los reclamos (un mudado sin id guardado se busca; un nacido en jugaygana.io no)
+      if (!jgId && !isP) { apiFails++; continue; }
+      const nr = await plat.getUserNetwinForDateRange(u.username, jgId, from, to, 'refund-remind-' + kind); // #129: por la fachada (misma firma; un mudado suma jugaygana.io + lo anterior)
       if (nr && nr.success) { if (Number(nr.totalGgr) > 0) losers.push(u.username); } else apiFails++;
     } catch (_) { apiFails++; }
     await new Promise((r) => setTimeout(r, 150));
@@ -24267,6 +25543,11 @@ app.get('/api/admin/reactivacion/stats', authMiddleware, adminMiddleware, async 
 // INTERRUPTOR MAESTRO: `featureFlags.sorteos` (COMANDOS → 🧩 Funciones), APAGADO de fábrica. Apagado ⇒ `GET /api/sorteos` responde
 // { enabled:false, off:true } (la app esconde todo), el resto de las rutas 404 FEATURE_OFF, y el motor / el aviso semanal no hacen nada.
 // `Config['sorteos'].enabled` es el interruptor de adentro de la sección (también apagado de fábrica).
+// #129b DOS PLATAFORMAS (mudanza a jugaygana.io): un usuario de la JUGAYGANA vieja recorre lo de siempre. Para un `partner`: lo apostado =
+// jugaygana.io por lote (`_sorteoPartnerStats`) + el tramo de la vieja anterior a su mudanza (misma cola y lector, si `plat.readsOldPlay`),
+// guardado en `SorteoScore.stat` y sin bajar nunca; el premio se acredita por la fachada con reference fija `vip-srt-…` y
+// `rolloverFlow:'sorteo'`; las marcas del acta recuerdan la plataforma del INTENTO; `_sorteoEntered*` = "la plataforma confirmó".
+// Detalle en docs/ARCHITECTURE.md §13.1.
 // Tiempos en sorteosRules (FREEZE_H, REVEAL_H, MIN_GAP_H, MID_REVEAL_HOUR) y reglas de cuándo se puede publicar/revelar en
 // `commitBlock` / `revealBlock` (nunca se adelanta). Al publicar la huella se guarda la lista de tickets que pueden ganar (anotados
 // antes del cierre, sin bloqueados / marcados / staff / multicuenta por banco) en `Config['srtfrz:<sorteo>:<hash>']` y su huella en el
@@ -24307,6 +25588,51 @@ const SORTEO_FINAL_AFTER_H = 3;      // la lectura FINAL de un período cerrado 
 const SORTEO_RENEW_EVERY_MS = 2 * 60000;    // #128c: los locks (motor y pago en curso) se renuevan POR TIEMPO, cada 2 min, sólo si siguen siendo del dueño
 const SORTEO_SENDING_FRESH_MS = 20 * 60000; // un envío de premio anotado hace menos de 20 min puede seguir en vuelo: no se libera
 const SORTEO_PAY_LOCK_MS = 15 * 60000; // lock de un pago (creditUserBalanceVerified puede tardar: verifica por saldo)
+// ---- #129b MUDANZA (réplica de lo de plataforma del #225 de AUTOREEMBOLSOSjygactivo, sobre el diseño de sorteos de ESTE repo) ----
+// Un jugador de la JUGAYGANA vieja (mudanza apagada o todavía sin mudar) sigue EXACTAMENTE el camino de siempre. Un MUDADO
+// (`User.platform === 'partner'`): lo apostado en jugaygana.io se lee POR LOTE (`plat.getPartnerPlayStats`, 100 por consulta, sin gastar
+// el tope de la vieja) y se le suma lo que apostó en la vieja dentro del período (`stat.oldWag`: lo último leído antes de mudarse + UNA
+// lectura final por la cola de siempre, sólo si `plat.readsOldPlay` ⇒ respeta el corte fijo 1-ene-2027). Nunca baja. Uno que se está
+// mudando AHORA (`platformMigrating`) no se lee en esa pasada. El premio en plata va por la fachada con la reference fija del premio.
+const SORTEO_PARTNER_FAIL_STOP = 3;  // lotes de jugaygana.io fallidos SEGUIDOS ⇒ no se consulta más en esta pasada (los puntajes guardados no se tocan)
+const SORTEO_PAY_SAVE_MS = 90000;    // cuánto se insiste en guardar la marca "la plataforma CONFIRMÓ que el premio entró" (aguanta un failover de la base)
+const _sorteoSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Repite `fn` (true/valor = listo; false o excepción = otra vez) con esperas crecientes (0,5 s … 5 s) hasta juntar `totalMs` de espera.
+async function _sorteoRetry(fn, totalMs) {
+  let spent = 0, i = 0, last = null;
+  for (;;) {
+    try { const r = await fn(i); if (r) return { ok: true, r, tries: i + 1 }; last = null; } catch (e) { last = e; }
+    const w = Math.min(5000, 500 * (i + 1)); if (spent + w > totalMs) return { ok: false, err: last, tries: i + 1 };
+    await _sorteoSleep(w); spent += w; i++;
+  }
+}
+// "La plataforma CONFIRMÓ que este premio entró" guardado APARTE del acta (doc propio + memoria de esta instancia), para cuando la base
+// no dejó anotar ni `credited` ni el bloqueo: el intento a medias (`sending`) y "No entró" lo consultan SIEMPRE antes de liberar nada.
+const _sorteoEnteredMem = new Map();
+function _sorteoEnteredKey(ref) { return ('srtentered_' + ref).toLowerCase().replace(/[^a-z0-9_-]/g, '_'); }
+async function _sorteoEnteredPut(ref, ent) { await Config.set(_sorteoEnteredKey(ref), ent, 'system'); return true; }
+// Lectura ESTRICTA: si la base falla, tira (quien llama no libera nada).
+async function _sorteoEnteredGet(ref) { const m = _sorteoEnteredMem.get(ref); if (m) return m; const doc = await Config.findOne({ key: _sorteoEnteredKey(ref) }).lean(); return (doc && doc.value && doc.value.entered === true) ? doc.value : null; }
+// Último recurso: sigue probando en segundo plano (cada 30 s, hasta 1 h) dejar la marca en la base para las demás instancias.
+function _sorteoEnteredLater(ref, ent, n) {
+  setTimeout(() => { _sorteoEnteredPut(ref, ent).then(() => logger.warn('[sorteos] premio ' + ref + ': marca "entró" guardada en la base (reintento ' + ((n || 0) + 1) + ')')).catch((e) => { if ((n || 0) < 120) _sorteoEnteredLater(ref, ent, (n || 0) + 1); else logger.error('[sorteos] premio ' + ref + ': NO se pudo guardar la marca "entró" en 1 h: ' + e.message); }); }, 30000);
+}
+// Nombre de la plataforma para los textos del panel / alertas (para la vieja queda "JUGAYGANA", como siempre).
+const _sorteoPlatName = (pf) => (pf === 'partner' ? 'jugaygana.io (plataforma NUEVA)' : 'JUGAYGANA');
+const _sorteoPlatOf = (u) => (u && u.platform === 'partner' ? 'partner' : 'jugaygana');
+// Rollover REAL de un premio en plata: flujo `sorteo` de GIFT_ROLLOVER_FLOWS (COMANDOS → Rollover de regalos). Sólo existe en jugaygana.io.
+async function _sorteoFlowRollover() { try { const c = await getGiftRollover(); const f = ((c && c.flows) || []).find((x) => x.key === 'sorteo'); return f ? Math.max(0, Math.round(Number(f.effective) || 0)) : 0; } catch (_) { return 0; } }
+// Config para ARMAR LAS BASES de un cliente: el rollover que de verdad le toca (0 si está en la JUGAYGANA vieja). Quien sigue en la vieja
+// pero SE VA A MUDAR (mudanza prendida y le toca: `plat.wouldMigrate`) puede cobrar ya mudado ⇒ las Bases se lo dicen en condicional
+// (`payout.rolloverIf`). Con el flujo `sorteo` en 0 (de fábrica) o la mudanza apagada, las Bases quedan como siempre.
+async function _sorteoCfgForUser(cfg, user) {
+  const flow = await _sorteoFlowRollover(); if (!(flow > 0)) return cfg;
+  const isPartner = !!(user && user.platform === 'partner'); let rolloverIf = 0;
+  if (!isPartner && user && user.id) {
+    try { const full = await User.findOne({ id: user.id }).lean(); if (full && (full.platformMigrating === true || await plat.wouldMigrate(full))) rolloverIf = flow; } catch (_) {}
+  }
+  return Object.assign({}, cfg, { payout: { rolloverX: isPartner ? flow : 0, rolloverIf } });
+}
 const SORTEO_BANK_STATES = ['auto_charged', 'manual_charged', 'shadow_matched', 'needs_review', 'duplicate'];
 const SORTEO_WEEK_DAYS = 7; // #1039: la cuenta tiene que tener al menos 7 días para anotarse (seguridad)
 const SORTEO_DRAWS_KEY = 'sorteodraws';
@@ -24484,12 +25810,92 @@ async function _sorteoStats(queue, now, budget, owner, onProgress) {
 // Lectura FINAL de un período cerrado: cubre hasta el fin del período Y se tomó al menos `SORTEO_FINAL_AFTER_H` horas después del cierre
 // (lo jugado puede tardar horas en figurar en royalty-statistics).
 function _sorteoIsFinal(o, p) { if (!o || !o.statUntil || !o.statAt || p.status !== 'closed') return false; return new Date(o.statUntil).getTime() >= p.end.getTime() && new Date(o.statAt).getTime() >= p.end.getTime() + SORTEO_FINAL_AFTER_H * 3600000; }
+// #129b: un MUDADO (`stat.plat === 'partner'`) además necesita CERRADA su parte de la JUGAYGANA vieja (`stat.oldFinal`). Para quien nunca
+// se mudó no hay `stat` ⇒ es `_sorteoIsFinal` tal cual.
+function _sorteoIsFinalAny(o, p) { return _sorteoIsFinal(o, p) && !(o && o.stat && o.stat.plat === 'partner' && o.stat.oldFinal !== true); }
 // ANOTADOS (hasta el cierre) con puntaje y SIN la lectura final de lo apostado (no cuentan los que no tienen id de JUGAYGANA).
 async function _sorteoPendingFinal(key, p) {
   if (p.status !== 'closed') return 0;
   const ids = (await SorteoEntry.find({ key, joinedAt: { $lte: p.end } }).select('userId').lean()).map((e) => e.userId); if (!ids.length) return 0;
-  const rows = await SorteoScore.find({ key, periodKey: p.periodKey, userId: { $in: ids } }).select('userId deposits statAt statUntil noJg').lean();
-  return rows.filter((o) => (Number(o.deposits) || 0) >= 1 && !o.noJg && !_sorteoIsFinal(o, p)).length;
+  const rows = await SorteoScore.find({ key, periodKey: p.periodKey, userId: { $in: ids } }).select('userId deposits statAt statUntil noJg stat').lean();
+  return rows.filter((o) => (Number(o.deposits) || 0) >= 1 && !o.noJg && !_sorteoIsFinalAny(o, p)).length;
+}
+// #129b LO APOSTADO EN JUGAYGANA.IO de los MUDADOS de todos los sorteos/períodos de la pasada, por lote (`plat.getPartnerPlayStats`: una
+// consulta cada 100 jugadores y por tramo de hasta 85 días). No gasta el tope de la vieja (`SORTEO_STATS_MAX`). Devuelve
+// Map(qk → { ok:true, wagered, bonusGranted, yKey?, wageredY? } | { ok:false, error }) sólo de los que se INTENTARON:
+//   · un lote que falla ⇒ esos jugadores quedan con lo guardado (los demás lotes siguen); `SORTEO_PARTNER_FAIL_STOP` lotes fallidos
+//     seguidos ⇒ jugaygana.io está caída: no se consulta más en esta pasada;
+//   · quien no viene en la respuesta = sin actividad en ese rango (0; el motor igual nunca baja lo guardado);
+//   · "hasta ayer" (misma regla del #128c): a quien no se leyó hoy se le pide además [inicio, ayer 23:59:59 ART] para que lo jugado
+//     antes de hoy no caiga en el día de la lectura.
+async function _sorteoPartnerStats(preps, pbud, owner) {
+  const out = new Map(); const SPAN = 85 * sorteosRules.DAY; let lastRenew = Date.now(), row = 0;
+  // Suma de los tramos de [start, to] para un grupo de hasta 100. Devuelve Map(id → { wagered, bonusGranted }) o { error }.
+  const readChunk = async (chunk, start, to) => {
+    const acc = new Map();
+    for (let t0 = start.getTime(); t0 <= to.getTime(); t0 += SPAN) {
+      const a = new Date(t0), b = new Date(Math.min(t0 + SPAN - 1000, to.getTime()));
+      let r = null; pbud.asked++;
+      try { r = await plat.getPartnerPlayStats(chunk.map((c) => c.username), a, b, 'sorteo'); } catch (e) { r = { success: false, error: e && e.message }; }
+      if (!r || !r.success) return { error: 'lo apostado en jugaygana.io: ' + jugaygana.errToString((r && r.error) || 'falló') };
+      for (const c of chunk) { const pl = (r.players || {})[c.username]; const o = acc.get(c.id) || { wagered: 0, bonusGranted: 0 }; if (pl) { o.wagered += Math.max(0, Number(pl.wagered) || 0); o.bonusGranted += Math.max(0, Number(pl.bonusGranted) || 0); } acc.set(c.id, o); }
+    }
+    return { acc };
+  };
+  for (const pr of preps) {
+    const list = pr.partner || []; const yEnd = _sorteoYesterdayEnd(pr.p.start, pr.until);
+    for (let i = 0; i < list.length; i += 100) {
+      if (pbud.down || pbud.lost) return out;
+      const chunk = list.slice(i, i + 100); const main = await readChunk(chunk, pr.p.start, pr.until);
+      let ys = null; const split = yEnd ? chunk.filter((c) => c.split) : [];
+      if (!main.error && split.length) ys = await readChunk(split, pr.p.start, yEnd);
+      const err = main.error || (ys && ys.error) || null;
+      if (err) {
+        pbud.fail += chunk.length; pbud.lastError = err; for (const c of chunk) out.set(pr.slot + '|' + c.id, { ok: false, error: err });
+        if (++row >= SORTEO_PARTNER_FAIL_STOP) { pbud.down = true; logger.warn('[sorteos] jugaygana.io no responde lo apostado (' + row + ' lotes fallidos seguidos: ' + err + '): no se consulta más en esta pasada; los puntajes guardados no se tocan'); }
+      } else {
+        row = 0; pbud.ok += chunk.length;
+        for (const c of chunk) { const o = main.acc.get(c.id) || { wagered: 0, bonusGranted: 0 }; const res = { ok: true, wagered: o.wagered, bonusGranted: o.bonusGranted }; if (c.split && ys) { res.yKey = sorteosRules.artDay(yEnd); res.wageredY = Math.min(((ys.acc.get(c.id) || {}).wagered) || 0, o.wagered); } out.set(pr.slot + '|' + c.id, res); }
+      }
+      if (Date.now() - lastRenew >= SORTEO_RENEW_EVERY_MS) { lastRenew = Date.now(); if (!(await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS))) { pbud.lost = true; return out; } }
+    }
+  }
+  return out;
+}
+// #129b: junta, para UN mudado, lo guardado + la lectura final de la vieja (`ro`, por la cola de siempre, qk `…|old`) + la lectura de
+// jugaygana.io (`rn`). Reglas (las de plataforma del #225 de la fuente):
+//   · `oldWag` = lo apostado en la vieja dentro del período. Al verlo mudado por 1ª vez arranca en lo último que se le había leído (el
+//     acumulado guardado más alto); la lectura final sólo vale si NO es menor (el acumulado no puede bajar): si es menor es una lectura
+//     fallida. `oldFinal` = ya no hay nada que leer en la vieja (lectura final hecha, o `plat.readsOldPlay` dice que no corresponde:
+//     se mudó antes del período, no tiene id de la vieja —nació en jugaygana.io— o pasó el corte fijo 1-ene-2027);
+//   · `newWag` = lo apostado en jugaygana.io en el período (nunca baja) · total = oldWag + newWag;
+//   · bonos que no suman puntos: lo que informa jugaygana.io MENOS lo que trae contado de más por UNIFICAR (`metadata.mergedBonus` de
+//     los regalos de la app), o los regalos de la app si son más.
+// Devuelve { r, st, set, final, bonus }: `st` con la misma forma que una lectura de la vieja (wagered / yKey / wageredY) para que el
+// reparto por día y el techo diario sean los de siempre.
+function _sorteoPartnerMerge(pr, d, old, results, presults, now, until, canBeFinal) {
+  const num = (v) => Math.max(0, Number(v) || 0); const mix = (a, b) => Object.assign({}, (a && typeof a === 'object') ? a : {}, b || {});
+  const info = (pr.pinfo && pr.pinfo.get(d._id)) || { needOld: false };
+  const was = !!(old.stat && old.stat.plat === 'partner'); const ps = was ? old.stat : {};
+  let oldWag = was ? num(ps.oldWag) : Object.values((old.cum && typeof old.cum === 'object') ? old.cum : {}).reduce((a, v) => Math.max(a, num(v)), 0);
+  let oldFinal = ps.oldFinal === true || !info.needOld; let oldFails = num(ps.oldFails); let oldTryAt = ps.oldTryAt || null; let oldOk = false, oldErr = null;
+  const set = {}; const ro = info.oldEarly ? null : (results.get(pr.slot + '|' + d._id + '|old') || null); // #129d (B7): demasiado pronto ⇒ no vale como final
+  if (ro) {
+    oldTryAt = now.toISOString();
+    if (ro.ok && num(ro.wagered) + 0.5 >= oldWag) { oldWag = num(ro.wagered); oldFinal = true; oldFails = 0; oldOk = true; set.segs = mix(old.segs, ro.segs); set.segMax = mix(old.segMax, ro.segMax); }
+    else { oldFails++; oldErr = ro.ok ? ('la JUGAYGANA vieja devolvió $' + Math.round(num(ro.wagered)) + ' y ya había $' + Math.round(oldWag) + ' (el acumulado no puede bajar): lectura descartada') : ro.error; }
+  }
+  const rn = presults.get(pr.slot + '|' + d._id) || null; let newWag = num(ps.newWag), bonusApi = num(ps.bonusApi), st = null;
+  if (rn && rn.ok) { newWag = Math.max(newWag, num(rn.wagered)); bonusApi = num(rn.bonusGranted); }
+  if ((rn && rn.ok) || oldOk) { st = { ok: true, wagered: oldWag + newWag }; if (rn && rn.ok && rn.yKey) { st.yKey = rn.yKey; st.wageredY = Math.min(oldWag + num(rn.wageredY), st.wagered); } }
+  if (rn && rn.ok) Object.assign(set, { statAt: now, statTryAt: now, statUntil: until, statFails: 0, noJg: false });
+  else if (rn) Object.assign(set, { statTryAt: now, statFails: (Number(old.statFails) || 0) + 1, noJg: false });
+  else set.noJg = false;
+  set.stat = { plat: 'partner', oldWag: Math.round(oldWag), oldFinal, oldTryAt, oldFails, newWag: Math.round(newWag), bonusApi: Math.round(bonusApi) };
+  const final = oldFinal && ((!!(rn && rn.ok) && canBeFinal) || _sorteoIsFinal(old, pr.p));
+  const bonus = Math.max(Math.max(0, bonusApi - (pr.mergedOf ? pr.mergedOf(d) : 0)), pr.giftsOf(d));
+  const r = rn ? { ok: !!rn.ok, error: rn.error } : (ro ? { ok: oldOk, error: oldErr } : null);
+  return { r, st, set, final, bonus, oldErr };
 }
 // Emisión de TICKETS: números correlativos del sorteo (contador atómico) + `seq` = n° de ticket DEL CLIENTE en el período (índice único
 // key+periodKey+userId+seq). Lo ya emitido se CUENTA en SorteoTicket (no en el puntaje), así que un corte a mitad de camino o una
@@ -24736,36 +26142,75 @@ async function _sorteoPrep(cfg, key, now, p, slot) {
     Transaction.aggregate([{ $match: Object.assign({}, SORTEO_REAL_DEP, range) }, { $group: { _id: '$userId', n: { $sum: 1 }, total: { $sum: '$amount' }, first: { $min: '$timestamp' }, username: { $first: '$username' } } }]),
     Transaction.aggregate([{ $match: Object.assign({}, SORTEO_REAL_DEP, range) }, { $group: { _id: { u: '$userId', d: { $dateToString: { format: '%Y-%m-%d', date: '$timestamp', timezone: '-03:00' } } }, total: { $sum: '$amount' } } }]),
     SorteoEntry.find({ key, joinedAt: { $lte: until } }).select('userId').lean(), // sólo para el ORDEN de la cola (los anotados se vuelven a leer al puntuar)
-    SorteoScore.find({ key, periodKey: p.periodKey }).select('userId cum segs segMax statAt statTryAt statFails statUntil noJg').lean(),
+    SorteoScore.find({ key, periodKey: p.periodKey }).select('userId cum segs segMax statAt statTryAt statFails statUntil noJg stat').lean(),
     SorteoTicket.aggregate([{ $match: { key, periodKey: p.periodKey } }, { $group: { _id: { u: '$userId', r: '$reason' }, n: { $sum: 1 } } }]),
     // regalos/bonos del período (locales). #128b: los reembolsos y el bono manual se guardan SIN userId (sólo username) ⇒ se agrupa
     // por los dos y se suma lo que venga por id + lo que venga sólo por nombre. (Todas las cargas reales sí llevan userId.)
-    Transaction.aggregate([{ $match: Object.assign({}, SORTEO_GIFT_MATCH, range) }, { $group: { _id: { u: { $ifNull: ['$userId', null] }, n: '$username' }, total: { $sum: '$amount' } } }])
+    Transaction.aggregate([{ $match: Object.assign({}, SORTEO_GIFT_MATCH, range) }, { $group: { _id: { u: { $ifNull: ['$userId', null] }, n: '$username' }, total: { $sum: '$amount' }, merged: { $sum: { $ifNull: ['$metadata.mergedBonus', 0] } } } }]) // #129b: `merged` = resto de bono que jugaygana.io re-otorgó al UNIFICAR (sólo lo usa la cuenta de un mudado)
   ]);
   const cands = deps.filter((d) => d._id && d.username);
   if (!cands.length) { await _sorteoDrawsAuto(cfg, key, p, now).catch(() => {}); return { done: { candidates: 0, scored: 0, ms: Date.now() - t0, period: p.periodKey } }; }
   const giftById = new Map(), giftByName = new Map();
   for (const x of giftAgg) { const g = x && x._id; const amt = Number(x && x.total) || 0; if (!g || !amt) continue; if (g.u) giftById.set(g.u, (giftById.get(g.u) || 0) + amt); else { const nk = _sorteoNameKey(g.n); if (nk) giftByName.set(nk, (giftByName.get(nk) || 0) + amt); } }
   const giftsOf = (d) => (giftById.get(d._id) || 0) + (giftByName.get(_sorteoNameKey(d.username)) || 0);
+  const mergedById = new Map(), mergedByName = new Map();
+  for (const x of giftAgg) { const g = x && x._id; const amt = Math.max(0, Number(x && x.merged) || 0); if (!g || !amt) continue; if (g.u) mergedById.set(g.u, (mergedById.get(g.u) || 0) + amt); else { const nk = _sorteoNameKey(g.n); if (nk) mergedByName.set(nk, (mergedByName.get(nk) || 0) + amt); } }
+  const mergedOf = (d) => (mergedById.get(d._id) || 0) + (mergedByName.get(_sorteoNameKey(d.username)) || 0);
   const prev = new Map(prevScores.map((x) => [x.userId, x])); const joinedQ = new Set(entries.map((e) => e.userId));
   // A quién se le pediría lo apostado: no a quien ya tiene la lectura FINAL del período cerrado, ni a quien se intentó hace menos de
   // 45 min, ni (por un día) a quien no tiene id de JUGAYGANA, ni (por 6 h) a quien ya falló 3 veces seguidas. Con el período recién
   // cerrado no se lee nada hasta `SORTEO_FINAL_AFTER_H` (esa lectura todavía no podría ser la final).
   const ms = (v) => (v ? new Date(v).getTime() : 0); const touchOf = (o) => Math.max(ms(o && o.statAt), ms(o && o.statTryAt)); const nowMs = now.getTime();
   const tooEarly = p.status === 'closed' && nowMs < p.end.getTime() + SORTEO_FINAL_AFTER_H * 3600000;
+  // #129b: plataforma de cada candidato. `platOf` sólo tiene a los que NO van por el camino de la vieja: 'partner' (mudado: su lectura
+  // es por lote, `_sorteoPartnerStats`) o 'migrating' (se está mudando AHORA: no se lee nada en esta pasada). Con la mudanza apagada
+  // queda vacío y todo sigue igual.
+  const uInfo = new Map(); for (let j = 0; j < cands.length; j += 1000) for (const u of await User.find({ id: { $in: cands.slice(j, j + 1000).map((d) => d._id) } }).select('id jugayganaUserId platform platformMigrating platformMigratedAt').lean()) uInfo.set(u.id, u);
+  const platOf = new Map(); for (const d of cands) { const u = uInfo.get(d._id); if (!u) continue; if (u.platformMigrating === true) platOf.set(d._id, 'migrating'); else if (u.platform === 'partner') platOf.set(d._id, 'partner'); }
   const want = tooEarly ? [] : cands.filter((d) => {
+    if (platOf.has(d._id)) return false;
     const o = prev.get(d._id); if (!o) return true; if (_sorteoIsFinal(o, p)) return false;
     if (nowMs - touchOf(o) <= 45 * 60000) return false;
     if (o.noJg && nowMs - ms(o.statTryAt) < SORTEO_NOID_RETRY_MS) return false;
     if ((Number(o.statFails) || 0) >= 3 && nowMs - ms(o.statTryAt) < SORTEO_FAIL_BACKOFF_MS) return false;
     return true;
   });
-  const jg = new Map(); for (let j = 0; j < want.length; j += 1000) for (const u of await User.find({ id: { $in: want.slice(j, j + 1000).map((d) => d._id) } }).select('id jugayganaUserId').lean()) jg.set(u.id, u.jugayganaUserId || null);
+  const jg = new Map(); for (const d of want) jg.set(d._id, (uInfo.get(d._id) || {}).jugayganaUserId || null);
   const need = want.map((d) => { const o = prev.get(d._id) || {}; const u = { qk: slot + '|' + d._id, id: d._id, username: d.username, jugayganaUserId: jg.get(d._id) || null, segs: o.segs || null, segMax: o.segMax || null, statAt: o.statAt || null, start: p.start, until, joined: joinedQ.has(d._id), touch: touchOf(o) }; u.cost = _sorteoStatCost(u, p.start, until, now); return u; });
-  return { key, p, slot, t0, until, cands, prev, dayAgg, tkAgg, giftsOf, need };
+  // #129b MUDADOS: (a) lectura por lote de jugaygana.io — todos salvo los que ya tienen la lectura final del período cerrado (y nada
+  // mientras el período recién cerró, misma regla `tooEarly`); (b) UNA lectura final de lo apostado en la vieja dentro del período, por
+  // la cola de siempre (qk `…|old`, sin "hasta ayer": es un solo número que ya no cambia, la cuenta vieja quedó cerrada), sólo si
+  // `plat.readsOldPlay` (se mudó dentro del período, tiene id de la vieja y no pasó el corte fijo) y con los mismos frenos de reintento.
+  const partner = [], pinfo = new Map();
+  for (const d of cands) {
+    if (platOf.get(d._id) !== 'partner') continue;
+    const o = prev.get(d._id) || {}; const u = uInfo.get(d._id); const ps = (o.stat && o.stat.plat === 'partner') ? o.stat : {};
+    let needOld = false; try { needOld = ps.oldFinal !== true && plat.readsOldPlay(u, p.start) === true; } catch (_) { needOld = false; }
+    // #129e (matiz de B7): quien se mudó DESPUÉS del cierre jugó TODO el período en la vieja. (a) Si ya tenía su lectura final de la
+    // vieja (la de siempre, `_sorteoIsFinal`), no hace falta otra: esa ES la final (`oldWag` sale de su acumulado guardado). (b) Si
+    // no la tenía, la espera "3 h desde la mudanza" tiene un TOPE TOTAL: nunca más allá de 2 × `SORTEO_FINAL_AFTER_H` desde el
+    // cierre (lo que cuenta para el período se jugó antes del cierre: a esa altura ya tuvo el doble del tiempo normal para figurar).
+    // Antes cada participante que se mudaba después del cierre corría la huella del 1° premio otras 3 h.
+    const _migAfterEnd = p.status === 'closed' && ms(u && u.platformMigratedAt) > p.end.getTime();
+    if (needOld && _migAfterEnd && !(o.stat && o.stat.plat === 'partner') && _sorteoIsFinal(o, p)) needOld = false;
+    // #129d (B7): esa lectura es FINAL (se toma una sola vez). Lo jugado tarda en figurar en la vieja: no se pide hasta
+    // `SORTEO_FINAL_AFTER_H` horas después de la mudanza (lo último que jugó antes de mudarse) ni, con el período cerrado, antes
+    // de esas horas desde el cierre (`tooEarly`). Mientras tanto `oldFinal` sigue en false y el período no se da por final.
+    const _migMs = ms(u && u.platformMigratedAt);
+    const _migWaitEnd = _migMs ? (_migAfterEnd ? Math.min(_migMs + SORTEO_FINAL_AFTER_H * 3600000, p.end.getTime() + 2 * SORTEO_FINAL_AFTER_H * 3600000) : _migMs + SORTEO_FINAL_AFTER_H * 3600000) : 0;
+    const oldEarly = needOld && (tooEarly || (!!_migMs && nowMs < _migWaitEnd));
+    pinfo.set(d._id, { needOld, oldEarly });
+    if (!tooEarly && !_sorteoIsFinal(o, p)) partner.push({ id: d._id, username: d.username, split: _sorteoNeedsSplit({ statAt: o.statAt || null }, p.start, until) });
+    if (!needOld || oldEarly) continue;
+    const tOld = ms(ps.oldTryAt); if (tOld && nowMs - tOld <= 45 * 60000) continue;
+    if ((Number(ps.oldFails) || 0) >= 3 && nowMs - tOld < SORTEO_FAIL_BACKOFF_MS) continue;
+    const q = { qk: slot + '|' + d._id + '|old', id: d._id, username: d.username, jugayganaUserId: u.jugayganaUserId, segs: o.segs || null, segMax: o.segMax || null, statAt: until, start: p.start, until, joined: joinedQ.has(d._id), touch: tOld, moved: true };
+    q.cost = _sorteoStatCost(q, p.start, until, now); need.push(q);
+  }
+  return { key, p, slot, t0, until, cands, prev, dayAgg, tkAgg, giftsOf, mergedOf, need, platOf, pinfo, partner };
 }
 // PASO 3: puntúa un sorteo/período con las lecturas de la cola (`results`: Map qk → resultado; sin entrada = no se intentó).
-async function _sorteoScoreOne(cfg, now, pr, results, owner) {
+async function _sorteoScoreOne(cfg, now, pr, results, owner, presults) {
   const { key, p, slot, until, cands, prev, dayAgg, tkAgg, giftsOf } = pr; const s = cfg[key]; const today = sorteosRules.artDay(until);
   // #128b: los ANOTADOS se leen acá, DESPUÉS de las consultas a JUGAYGANA (que pueden tardar minutos): quien se anotó mientras tanto
   // no queda pisado como "no anotado". Período cerrado: anotado = antes del cierre (#271b).
@@ -24778,12 +26223,17 @@ async function _sorteoScoreOne(cfg, now, pr, results, owner) {
   const ops = []; let issued = 0, i = 0, pendingFinal = 0; const sx = { asked: 0, ok: 0, fail: 0, noId: 0, sinLeer: 0, enCola: pr.need.length };
   for (const d of cands) {
     if (++i % 200 === 0) await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS);
-    const r = results.get(slot + '|' + d._id) || null; const st = r && r.ok ? r : null; const old = prev.get(d._id) || {};
+    let r = results.get(slot + '|' + d._id) || null; let st = r && r.ok ? r : null; const old = prev.get(d._id) || {};
+    // #129b: MUDADO ⇒ `st` sale de juntar jugaygana.io + la vieja (`_sorteoPartnerMerge`); el resto del cálculo es el de siempre.
+    // Uno que se está mudando AHORA no tiene lectura (r = null): queda con lo guardado y, si está anotado, la huella lo espera.
+    const pf = pr.platOf ? pr.platOf.get(d._id) : null; const pm = pf === 'partner' ? _sorteoPartnerMerge(pr, d, old, results, presults || new Map(), now, until, canBeFinal) : null;
+    if (pm) { r = pm.r; st = pm.st; sx.partner = (sx.partner || 0) + 1; if (pm.oldErr) sx.oldErr = String(pm.oldErr).slice(0, 160); } else if (pf === 'migrating') sx.migrating = (sx.migrating || 0) + 1;
     if (r) { sx.asked++; if (r.ok) sx.ok++; else if (r.noId) sx.noId++; else sx.fail++; }
     if (!st && !old.statAt) sx.sinLeer++;
-    const isJ = joined.has(d._id); const noJg = r ? !!r.noId : !!old.noJg;
+    const isJ = joined.has(d._id); const noJg = pm ? false : (r ? !!r.noId : !!old.noJg);
     // la huella del 1° premio sólo espera a los ANOTADOS que se pueden leer (con id) y todavía no tienen la lectura final
-    if (p.status === 'closed' && isJ && !noJg && !(st && canBeFinal) && !_sorteoIsFinal(old, p)) pendingFinal++;
+    const fin = pm ? pm.final : ((st && canBeFinal) || _sorteoIsFinal(old, p));
+    if (p.status === 'closed' && isJ && !noJg && !fin) pendingFinal++;
     // apuesta POR DÍA: diferencia entre los acumulados de JUGAYGANA guardados cada día. Sin lectura nueva (no entró en la pasada o
     // JUGAYGANA falló) el acumulado guardado NO se toca: los puntos de juego quedan como estaban y los de cargas se recalculan igual.
     const cum = Object.assign({}, (old.cum && typeof old.cum === 'object') ? old.cum : {}); if (st && st.yKey && st.yKey < today) cum[st.yKey] = Math.max(Number(cum[st.yKey]) || 0, Math.round(Number(st.wageredY) || 0)); // #128c B4: lo jugado hasta ayer va al día de ayer, no al de la lectura
@@ -24791,7 +26241,7 @@ async function _sorteoScoreOne(cfg, now, pr, results, owner) {
     const days = {}; let last = 0;
     for (const k2 of Object.keys(cum).sort()) { const v = Math.max(0, Number(cum[k2]) || 0); days[k2] = { wag: Math.max(0, v - last), dep: 0 }; last = Math.max(last, v); }
     const dd = depDays.get(d._id) || {}; for (const k2 of Object.keys(dd)) { days[k2] = days[k2] || { wag: 0, dep: 0 }; days[k2].dep = dd[k2]; }
-    const pts = sorteosRules.computePoints(s, { days, depositTotal: d.total, bonusGranted: giftsOf(d), deposits: d.n, missionWeeks: 0, weeksElapsed });
+    const pts = sorteosRules.computePoints(s, { days, depositTotal: d.total, bonusGranted: pm ? pm.bonus : giftsOf(d), deposits: d.n, missionWeeks: 0, weeksElapsed });
     // tickets: nunca bajan; se emite la diferencia contra lo que DE VERDAD está emitido (SorteoTicket)
     const h = have.get(d._id) || { juego: 0, dia: 0, hito: 0 }; const hadTotal = h.juego + h.dia + h.hito;
     const reasons = []; for (const [cat, rz] of [['play', 'juego'], ['days', 'dia'], ['milestones', 'hito']]) { const delta = Math.max(0, pts.tickets[cat] - h[rz]); for (let j = 0; j < delta; j++) reasons.push(rz); }
@@ -24802,7 +26252,8 @@ async function _sorteoScoreOne(cfg, now, pr, results, owner) {
     }
     const mix = (a, b) => Object.assign({}, (a && typeof a === 'object') ? a : {}, b || {});
     let stSet = {};
-    if (st) stSet = { statAt: now, statTryAt: now, statUntil: until, statFails: 0, noJg: false, segs: mix(old.segs, st.segs), segMax: mix(old.segMax, st.segMax) };
+    if (pm) stSet = pm.set; // #129b: mudado (incluye `stat`)
+    else if (st) stSet = { statAt: now, statTryAt: now, statUntil: until, statFails: 0, noJg: false, segs: mix(old.segs, st.segs), segMax: mix(old.segMax, st.segMax) };
     else if (r) stSet = { statTryAt: now, noJg: !!r.noId, statFails: r.noId ? (Number(old.statFails) || 0) : (Number(old.statFails) || 0) + 1 }; // intento fallido: pasa al final de la cola
     const set = Object.assign(stSet, { username: d.username, points: pts.points, basePts: pts.basePts, dayPts: pts.dayPts, weekPts: pts.weekPts, missionPts: pts.missionPts, realShare: pts.realShare,
       wagered: pts.wagered, wageredCounted: pts.wageredCounted, deposits: d.n, depositTotal: Math.round(d.total), depositDays: pts.depositDays, activeWeeks: pts.activeWeeks, streakWeeks: pts.streakWeeks, missionWeeks: 0,
@@ -24819,7 +26270,7 @@ async function _sorteoScoreOne(cfg, now, pr, results, owner) {
   await _sorteoDrawsAuto(cfg, key, p, now, { holdMain }).catch((e) => logger.warn('[sorteos] sorteo auto ' + key + ': ' + e.message));
   const out = { candidates: cands.length, scored: ops.length, tickets: issued, ms: Date.now() - pr.t0, period: p.periodKey, status: p.status, stats: sx };
   if (pendingFinal) { out.pendingFinal = pendingFinal; out.holdMain = holdMain; out.waitUntil = new Date(waitUntil).toISOString(); } // anotados sin la lectura final (la huella espera hasta waitUntil)
-  if (sx.asked && !sx.ok && sx.fail) out.warn = 'JUGAYGANA no respondió lo apostado de ningún jugador de este sorteo: se dejaron los puntajes guardados';
+  if (sx.asked && !sx.ok && sx.fail) out.warn = (sx.partner && sx.partner >= sx.asked ? 'jugaygana.io' : (sx.partner ? 'Ninguna plataforma' : 'JUGAYGANA')) + ' no respondió lo apostado de ningún jugador de este sorteo: se dejaron los puntajes guardados';
   return out;
 }
 // Motor (cada hora). #271b: también el MES QUE CERRÓ del mensual (se puntúa hasta su fin; huella y semilla según las reglas),
@@ -24857,17 +26308,22 @@ async function _sorteoTick(opts) {
     const pending = preps.reduce((a, pr) => a.concat(pr.need), []); const queue = _sorteoQueuePick(pending, budget.left);
     const prog = (n) => { _sorteoDiag.running = { since: now, done: n, queue: queue.length, waiting: pending.length }; return _sorteoDiagSave(); };
     let results = new Map();
-    if (queue.length) { await prog(0); results = await _sorteoStats(queue, now, budget, owner, prog); }
+    // #129b: primero los MUDADOS (jugaygana.io por lote: rápido y sin gastar el tope de la vieja). Si no hay ninguno, no se llama a nada.
+    const pbud = { asked: 0, ok: 0, fail: 0, down: false, lost: false, lastError: null }; let presults = new Map();
+    if (preps.some((pr) => pr.partner && pr.partner.length)) { try { presults = await _sorteoPartnerStats(preps, pbud, owner); } catch (e) { pbud.lastError = e.message; logger.warn('[sorteos] lectura de jugaygana.io: ' + e.message + ' (los puntajes guardados no se tocan)'); } }
+    if (pbud.lost) budget.lost = true;
+    if (queue.length && !budget.lost) { await prog(0); results = await _sorteoStats(queue, now, budget, owner, prog); }
     // #128c: si el lock ya no es de esta instancia (venció y lo tomó otra) NO se puntúa: la otra pasada es la que vale.
     if (budget.lost || !(await _sorteoLockRenew('tick', owner, SORTEO_TICK_LOCK_MS))) { _sorteoDiag.lastError = 'pasada cortada: el lock del motor pasó a otra instancia'; logger.warn('[sorteos] tick: ' + _sorteoDiag.lastError); return { lost: true }; }
     // 3) puntuar
     for (const pr of preps) {
-      try { _sorteoDiag.runs[pr.slot] = Object.assign({ at: now }, await _sorteoScoreOne(cfg, now, pr, results, owner)); }
+      try { _sorteoDiag.runs[pr.slot] = Object.assign({ at: now }, await _sorteoScoreOne(cfg, now, pr, results, owner, presults)); }
       catch (e) { keyOk.set(pr.key, false); _sorteoDiag.runs[pr.slot] = { at: now, error: e.message, period: pr.p.periodKey }; _sorteoDiag.lastError = pr.slot + ': ' + e.message; logger.warn('[sorteos] ' + pr.slot + ': ' + e.message); }
     }
     for (const [key, ok] of keyOk) if (ok) await _sorteoMarkOk(key, now);
     if (!Object.values(_sorteoDiag.runs).some((r) => r && r.error)) _sorteoDiag.lastError = null;
     _sorteoDiag.stats = { asked: budget.asked, ok: budget.ok, fail: budget.fail, noId: budget.noId, down: budget.down, max: SORTEO_STATS_MAX, queued: queue.length, waiting: pending.length, lastError: budget.fail ? budget.lastError : null };
+    if (pbud.asked) _sorteoDiag.stats.partner = { asked: pbud.asked, ok: pbud.ok, fail: pbud.fail, down: pbud.down, lastError: pbud.fail ? pbud.lastError : null }; // #129b: consultas por lote a jugaygana.io (asked) y jugadores leídos / fallidos
     _sorteoPubCache.clear(); done = true;
     return { ok: true };
   } catch (e) { _sorteoDiag.lastError = e.message; logger.warn('[sorteos] tick: ' + e.message); return { error: e.message }; }
@@ -24916,11 +26372,11 @@ app.get('/api/sorteos', authMiddleware, async (req, res) => {
     if (!(await _sorteosOn())) return res.json({ enabled: false, off: true, sorteos: [] }); // la app esconde todo
     const { cfg, communityUrl } = await _sorteosCfgApp(); const now = new Date();
     if (!cfg.enabled) return res.json({ enabled: false, sorteos: [] });
-    const user = await User.findOne({ id: req.user.userId }).select('id username phone phoneVerified fcmToken fcmTokenContext fcmTokens createdAt').lean();
+    const user = await User.findOne({ id: req.user.userId }).select('id username phone phoneVerified fcmToken fcmTokenContext fcmTokens createdAt platform').lean();
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     const hasDep = !!(await Transaction.findOne(Object.assign({ userId: user.id }, SORTEO_REAL_DEP)).select('_id').lean());
     const entries = await SorteoEntry.find({ userId: user.id }).lean(); const byKey = new Map(entries.map((e) => [e.key, e]));
-    const draws = await _sorteoDrawsAll(); const brand = SORTEO_BRAND;
+    const draws = await _sorteoDrawsAll(); const brand = SORTEO_BRAND; const cfgU = await _sorteoCfgForUser(cfg, user); // #129b: Bases con el rollover REAL de este cliente (sólo jugaygana.io; sin rollover de premios queda `cfg`)
     const out = [];
     for (const key of SORTEO_KEYS) {
       const s = cfg[key]; if (!s.enabled) continue;
@@ -24957,7 +26413,7 @@ app.get('/api/sorteos', authMiddleware, async (req, res) => {
         tickets: { total: tTotal, mine: tMine, list: tList.map((t) => ({ n: t.n, reason: t.reason, at: t.at })), chance: tTotal ? tMine / tTotal : 0 },
         draws: { main: mainDraw, mid: mids, prevMain }, near, counts,
         me: { joined: !!ent, joinedAt: ent ? ent.joinedAt : null, checks, missing, canJoin: !ent && !missing.length && p.status !== 'closed', points: mine ? mine.points : 0, rank: myRank, wagered: mine ? mine.wagered : 0, eligible: !!(mine && mine.eligible), gapTo3, deposits: mine ? mine.deposits : 0, depositDays: mine ? mine.depositDays || 0 : 0, activeWeeks: mine ? mine.activeWeeks || 0 : 0, streakWeeks: mine ? mine.streakWeeks || 0 : 0, ticketsPlay: mine ? mine.ticketsPlay || 0 : 0, ticketsDays: mine ? mine.ticketsDays || 0 : 0, ticketsMilestones: mine ? mine.ticketsMilestones || 0 : 0, weekPts: mine ? mine.weekPts || 0 : 0, breakdown: mine ? { basePts: mine.basePts, dayPts: mine.dayPts, missionPts: mine.missionPts, realShare: mine.realShare, deposits: mine.deposits } : null },
-        top: rows, winners, draw, extraDraw, terms: sorteosRules.terms(cfg, key, now, brand)
+        top: rows, winners, draw, extraDraw, terms: sorteosRules.terms(cfgU, key, now, brand)
       });
     }
     res.json({ enabled: true, now: now.toISOString(), requirements: cfg.requirements, communityUrl, brand, sorteos: out });
@@ -25032,7 +26488,11 @@ app.get('/api/admin/sorteos', authMiddleware, adminMiddleware, _sorteoGate, asyn
         extra
       };
     }
-    res.json({ config: cfg, diag: await _sorteoDiagView(), communityUrl: await _sorteoCommunityUrl(), now, canEdit: _sorteoIsGeneral(req), activation: await _sorteoActDoc().catch(() => ({})), times: { extraMethod: sorteosRules.EXTRA_METHOD, freezeH: sorteosRules.FREEZE_H, finalWaitH: sorteosRules.FINAL_WAIT_H, finalAfterH: SORTEO_FINAL_AFTER_H, revealH: sorteosRules.REVEAL_H, minGapH: sorteosRules.MIN_GAP_H, midRevealHour: sorteosRules.MID_REVEAL_HOUR }, nudgeLast: await getConfig('sorteonudgelast', null), sorteos: out });
+    // #129b: plataforma ACTUAL de los clientes con un premio bloqueado / a medias (el panel avisa si se mudaron después del intento:
+    // la reference fija sólo deduplica DENTRO de jugaygana.io) y rollover real de un premio en plata (flujo `sorteo`, sólo jugaygana.io).
+    const holdIds = new Set(); for (const d of Object.values(draws)) for (const f of ['blocked', 'sending']) for (const id of Object.keys((d && d[f]) || {})) holdIds.add(id);
+    const holdUsers = {}; if (holdIds.size) for (const u of await User.find({ id: { $in: [...holdIds] } }).select('id platform platformMigrating').lean()) holdUsers[u.id] = { platform: u.platform === 'partner' ? 'partner' : 'jugaygana', migrating: u.platformMigrating === true };
+    res.json({ holdUsers, prizeRollover: await _sorteoFlowRollover(), config: cfg, diag: await _sorteoDiagView(), communityUrl: await _sorteoCommunityUrl(), now, canEdit: _sorteoIsGeneral(req), activation: await _sorteoActDoc().catch(() => ({})), times: { extraMethod: sorteosRules.EXTRA_METHOD, freezeH: sorteosRules.FREEZE_H, finalWaitH: sorteosRules.FINAL_WAIT_H, finalAfterH: SORTEO_FINAL_AFTER_H, revealH: sorteosRules.REVEAL_H, minGapH: sorteosRules.MIN_GAP_H, midRevealHour: sorteosRules.MID_REVEAL_HOUR }, nudgeLast: await getConfig('sorteonudgelast', null), sorteos: out });
   } catch (e) { logger.error('[sorteos] admin GET: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
 });
 app.put('/api/admin/sorteos', authMiddleware, adminMiddleware, _sorteoGate, _sorteoOwnerOnly, async (req, res) => {
@@ -25193,7 +26653,9 @@ async function _sorteoPrizeTx(o) {
   const ex = await Transaction.findOne({ $or: [{ id }, { type: 'bonus', 'metadata.sorteoRef': o.ref }] }).select('id').lean(); if (ex) return ex;
   try {
     const tx = await Transaction.create({ id, type: 'bonus', userId: o.user.id, username: o.user.username, amount: o.amount, description: 'Premio del ' + o.label, adminId: o.admin.userId, adminUsername: o.admin.username, adminRole: o.admin.role || 'admin', transactionId: o.txId || null, status: 'completed',
-      metadata: { source: 'sorteo_prize', sorteoRef: o.ref, sorteo: o.key, periodKey: o.periodKey, kind: o.kind, date: o.date || null, verifiedByBalance: !!(o.credit && o.credit.verifiedByBalance), resolved: (o.credit && o.credit.resolved) || null }, timestamp: new Date() });
+      metadata: Object.assign({ source: 'sorteo_prize', sorteoRef: o.ref, sorteo: o.key, periodKey: o.periodKey, kind: o.kind, date: o.date || null, verifiedByBalance: !!(o.credit && o.credit.verifiedByBalance), resolved: (o.credit && o.credit.resolved) || null },
+        // #129b: sólo cuando el premio entró en jugaygana.io (para un premio de la vieja la metadata queda como siempre)
+        (o.credit && o.credit.platform === 'partner') ? Object.assign({ platform: 'partner', duplicate: !!o.credit.duplicate, rolloverApplied: Number(o.credit.rolloverApplied) || 0 }, _giftMetaFields(o.credit)) : {}), timestamp: new Date() });
     if (!tx) throw new Error('Transaction.create sin resultado'); return tx;
   } catch (e) { if (e && e.code === 11000) return { id }; throw e; }
 }
@@ -25228,6 +26690,7 @@ async function _sorteoPrizeFinish(a, user, amount, label, credit, admin) {
     return retry('El premio se acreditó pero no se pudo registrar en la app.');
   }
   const paid = { at: new Date().toISOString(), by: admin.username, ref: a.ref, amount, txId, verifiedByBalance: !!(credit && credit.verifiedByBalance), resolved: (credit && credit.resolved) || null };
+  if (credit && credit.platform === 'partner') Object.assign(paid, { platform: 'partner', duplicate: !!credit.duplicate, rolloverApplied: Number(credit.rolloverApplied) || 0 }); // #129b
   let wr;
   try { wr = await Config.collection.updateOne(Object.assign({ key: SORTEO_DRAWS_KEY, ['value.' + a.dk + '.paid.' + a.userId]: { $exists: false } }, a.who), { $set: { ['value.' + a.dk + '.paid.' + a.userId]: paid }, $unset: { ['value.' + a.dk + '.payErr.' + a.userId]: '', ['value.' + a.dk + '.sending.' + a.userId]: '', ['value.' + a.dk + '.blocked.' + a.userId]: '' } }); }
   catch (e) { await _sorteoPayErrSet(a, admin.username, 'acreditado y registrado pero sin marcar: ' + e.message); logger.error(`[sorteos] premio ${a.ref}: no se pudo marcar pagado: ${e.message}`); return retry('El premio se acreditó y registró, pero no se pudo marcar como pagado.'); }
@@ -25239,23 +26702,36 @@ async function _sorteoPrizeFinish(a, user, amount, label, credit, admin) {
   }
   logger.info(`[sorteos] PREMIO ACREDITADO ${a.ref} ${user.username} $${amount}${paid.resolved ? ' (resuelto a mano: ' + paid.resolved + ')' : ''}${paid.verifiedByBalance ? ' (confirmado por saldo)' : ''} por ${admin.username}`);
   try { // ESTA llamada escribió `paid` ⇒ avisa
-    const msg = await renderSystemCommand('/sys_sorteo_paid', SORTEO_PAID_DEFAULT, { monto: sorteosRules.money(amount), sorteo: label });
+    // #129b: nota del rollover REAL (`_rollNote`: vacía si entró libre —siempre en la vieja—; "se sumó al bono…" si jugaygana.io lo unificó).
+    const note = (credit && credit.platform === 'partner') ? _rollNote({ rolloverApplied: Number(credit.rolloverApplied) || 0, mergedTotal: credit.mergedTotal || null }) : '';
+    let msg = await renderSystemCommand('/sys_sorteo_paid', SORTEO_PAID_DEFAULT, { monto: sorteosRules.money(amount), sorteo: label, rollover: note });
+    if (msg && note && !msg.includes(note.trim().slice(0, 30))) msg += note; // el texto de COMANDOS no trae {rollover}: la nota va igual
     if (msg) await _sorteoSendUserMsg(user, msg, { push: { title: '🎉 Premio del sorteo acreditado', body: msg, data: { url: '/', kind: 'personal' } } });
   } catch (_) {}
   return [200, { success: true, paid }];
 }
 // Deja el premio BLOQUEADO (no se sabe si la plata entró): nadie lo puede volver a pagar hasta que el admin general lo resuelva.
-async function _sorteoPrizeBlock(a, user, amount, label, admin, why, entered) {
-  const at = new Date().toISOString(); const text = 'VERIFICAR en JUGAYGANA antes de tocar nada: ' + String(why).slice(0, 220);
+// #129b: `px` = { platform, rollAsk, txId } del INTENTO (en qué plataforma se mandó: es donde hay que mirar). Sin `px` o con la vieja,
+// los textos y lo guardado son los de siempre. Si el bloqueo "ENTRÓ" no se pudo guardar, queda además la marca aparte (`_sorteoEntered*`).
+async function _sorteoPrizeBlock(a, user, amount, label, admin, why, entered, px) {
+  const pfN = _sorteoPlatName(px && px.platform); const isNew = !!(px && px.platform === 'partner');
+  const at = new Date().toISOString(); const text = 'VERIFICAR en ' + pfN + ' antes de tocar nada: ' + String(why).slice(0, 220);
+  const extra = isNew ? { platform: 'partner', rollAsk: Number(px.rollAsk) || 0 } : {}; if (px && px.txId) extra.txId = px.txId;
   let saved = false;
   for (let i = 0; i < 2 && !saved; i++) {
-    try { const r = await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY }, { $set: { ['value.' + a.dk + '.blocked.' + a.userId]: Object.assign({ at, by: admin.username, error: String(why).slice(0, 300), ref: a.ref, amount }, entered ? { entered: true } : {}), ['value.' + a.dk + '.payErr.' + a.userId]: { at, by: admin.username, error: text, ref: a.ref, verify: true } } }); saved = !!(r && r.matchedCount); }
+    try { const r = await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY }, { $set: { ['value.' + a.dk + '.blocked.' + a.userId]: Object.assign({ at, by: admin.username, error: String(why).slice(0, 300), ref: a.ref, amount }, extra, entered ? { entered: true } : {}), ['value.' + a.dk + '.payErr.' + a.userId]: { at, by: admin.username, error: text, ref: a.ref, verify: true } } }); saved = !!(r && r.matchedCount); }
     catch (e) { logger.error(`[sorteos] premio ${a.ref}: no se pudo guardar el BLOQUEO (${e.message})`); }
   }
   // Si ni siquiera se pudo guardar el bloqueo, la marca `sending` (escrita ANTES de mandar la plata) sigue ahí y bloquea igual.
   logger.error(`[sorteos] PREMIO BLOQUEADO ${a.ref} ${user.username} $${amount}: ${why}`);
-  try { await _alertMoneyAmbiguous('Premio del ' + label + ' (sorteos · ' + a.ref + ')', user.id, user.username, amount, why); } catch (_) {}
-  return [409, { error: '🛑 VERIFICAR: JUGAYGANA no confirmó si el premio entró. NO se reintenta. Mirá el saldo / historial del cliente en JUGAYGANA y resolvelo con "✅ Ya entró" o "↩️ No entró" (sólo el admin general).', code: 'PRIZE_BLOCKED', blocked: true, ref: a.ref }];
+  try { await _alertMoneyAmbiguous('Premio del ' + label + ' (sorteos · ' + a.ref + ')' + (isNew ? ' — el intento fue en ' + pfN + ': verificar AHÍ' : ''), user.id, user.username, amount, why, isNew ? 'partner' : 'jugaygana'); } catch (_) {}
+  if (entered && !saved) { // #129b: la plataforma CONFIRMÓ y el acta no aceptó el bloqueo ⇒ marca aparte ("No entró" la consulta siempre)
+    const ent = { entered: true, at, by: admin.username, ref: a.ref, amount, platform: isNew ? 'partner' : 'jugaygana', txId: (px && px.txId) || null, rollAsk: Number(px && px.rollAsk) || 0 };
+    logger.error('[sorteos] premio ' + a.ref + ': no se pudo anotar el bloqueo "ENTRÓ" en el acta: se guarda la marca aparte');
+    const mk = await _sorteoRetry(() => _sorteoEnteredPut(a.ref, ent), SORTEO_PAY_SAVE_MS);
+    if (!mk.ok) { logger.error('[sorteos] premio ' + a.ref + ': la base sigue sin aceptar la marca "entró" (' + ((mk.err && mk.err.message) || '?') + '): se sigue intentando en segundo plano'); _sorteoEnteredLater(a.ref, ent, 0); }
+  }
+  return [409, { error: '🛑 VERIFICAR: ' + pfN + ' no confirmó si el premio entró. NO se reintenta. Mirá el saldo / historial del cliente en ' + pfN + ' y resolvelo con "✅ Ya entró" o "↩️ No entró" (sólo el admin general).', code: 'PRIZE_BLOCKED', blocked: true, ref: a.ref }];
 }
 // #128b: errores de `creditUserBalanceVerified` (sin `ambiguous`) en los que se SABE que el premio no entró: no había sesión / no se
 // pudo renovar (no se mandó nada), el usuario no existe en JUGAYGANA (no se mandó nada) o la plataforma rechazó por sesión inválida
@@ -25289,35 +26765,64 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
   try {
     const d = await _sorteoDrawGet(a.dk); const pa = _sorteoPrizeAmount(d, a); if (pa.err) return send(pa.err);
     const amount = pa.amount; const label = await _sorteoPrizeLabel(d, a); const uid = a.userId;
-    const user = await User.findOne({ id: uid }).select('id username isBlocked jugayganaUserId fcmToken fcmTokens fcmTokenContext notifPrefs').lean();
+    const user = await User.findOne({ id: uid }).select('id username isBlocked jugayganaUserId platform platformMigrating fcmToken fcmTokens fcmTokenContext notifPrefs').lean();
     if (d.paid && d.paid[uid]) { // ya marcado: si falta su Transaction (corte viejo), se crea ahora
       const pd = d.paid[uid]; let txMissing = false;
-      if (user) { try { await _sorteoPrizeTx({ user, amount, label, ref: a.ref, key: a.key, periodKey: a.periodKey, kind: a.kind, date: a.date, credit: { verifiedByBalance: !!pd.verifiedByBalance, resolved: pd.resolved || null }, txId: pd.txId, admin: req.user }); } catch (e) { txMissing = true; logger.warn('[sorteos] Transaction del premio ' + a.ref + ': ' + e.message); } }
+      if (user) { try { await _sorteoPrizeTx({ user, amount, label, ref: a.ref, key: a.key, periodKey: a.periodKey, kind: a.kind, date: a.date, credit: { verifiedByBalance: !!pd.verifiedByBalance, resolved: pd.resolved || null, platform: pd.platform || null, duplicate: !!pd.duplicate, rolloverApplied: pd.rolloverApplied }, txId: pd.txId, admin: req.user }); } catch (e) { txMissing = true; logger.warn('[sorteos] Transaction del premio ' + a.ref + ': ' + e.message); } }
       return res.json({ success: true, alreadyPaid: true, paid: pd, txMissing });
     }
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado' });
     const prev = d.credited && d.credited[uid];
     if (prev) { // la plata YA entró en un intento anterior: sólo se registra y se marca (no se llama a JUGAYGANA)
       logger.info(`[sorteos] premio ${a.ref}: ya acreditado el ${prev.at} — sólo se registra y se marca`);
-      return send(await _sorteoPrizeFinish(a, user, amount, label, { txId: prev.txId || null, verifiedByBalance: !!prev.verifiedByBalance, resolved: prev.resolved || null }, req.user));
+      return send(await _sorteoPrizeFinish(a, user, amount, label, { txId: prev.txId || null, verifiedByBalance: !!prev.verifiedByBalance, resolved: prev.resolved || null, platform: prev.platform || null, duplicate: !!prev.duplicate, rolloverApplied: Number(prev.rolloverApplied) || 0, creditedAs: prev.creditedAs || null, mergedOld: prev.mergedOld || null, mergedTotal: prev.mergedTotal || null, fallbackReason: prev.fallbackReason || null, success: true }, req.user));
     }
-    if (d.blocked && d.blocked[uid]) return res.status(409).json({ error: '🛑 Este premio está BLOQUEADO: un intento anterior no se pudo confirmar (' + String(d.blocked[uid].error || '').slice(0, 160) + '). Verificá en JUGAYGANA y resolvelo con "✅ Ya entró" o "↩️ No entró".', code: 'PRIZE_BLOCKED', blocked: true, ref: a.ref });
-    if (d.sending && d.sending[uid]) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, 'un intento anterior (' + d.sending[uid].at + ', ' + (d.sending[uid].by || '?') + ') mandó el premio y no llegó a anotar el resultado'));
+    if (d.blocked && d.blocked[uid]) {
+      const b0 = d.blocked[uid];
+      // #129b: ¿la plataforma lo había confirmado y sólo quedó la marca aparte? ⇒ el bloqueo pasa a "ENTRÓ" ("No entró" queda prohibido)
+      if (b0.entered !== true) { const ent0 = await _sorteoEnteredGet(a.ref); if (ent0) { try { await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY, ['value.' + a.dk + '.blocked.' + uid]: { $exists: true } }, { $set: { ['value.' + a.dk + '.blocked.' + uid + '.entered']: true } }); } catch (_) {} } }
+      return res.status(409).json({ error: '🛑 Este premio está BLOQUEADO: un intento anterior no se pudo confirmar (' + String(b0.error || '').slice(0, 160) + '). Verificá en ' + _sorteoPlatName(b0.platform) + ' y resolvelo con "✅ Ya entró" o "↩️ No entró".', code: 'PRIZE_BLOCKED', blocked: true, ref: a.ref });
+    }
+    if (d.sending && d.sending[uid]) {
+      const s0 = d.sending[uid]; const px0 = { platform: s0.platform || null, rollAsk: s0.rollAsk || 0 };
+      const ent0 = await _sorteoEnteredGet(a.ref); // #129b: intento a medias + marca aparte "entró" ⇒ bloqueado como ENTRÓ
+      if (ent0) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, 'el premio SÍ se acreditó en ' + _sorteoPlatName(ent0.platform || s0.platform) + ' (confirmado) en el intento del ' + s0.at + ' pero no quedó anotado en la app: NO volver a acreditar, resolver con "✅ Ya entró"', true, { platform: ent0.platform || s0.platform || null, rollAsk: ent0.rollAsk || s0.rollAsk || 0, txId: ent0.txId || null }));
+      return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, 'un intento anterior (' + s0.at + ', ' + (s0.by || '?') + ') mandó el premio y no llegó a anotar el resultado', false, px0));
+    }
     if (user.isBlocked) return res.status(400).json({ error: 'La cuenta está bloqueada: no se acredita.' });
+    // #129b: la cuenta se está MUDANDO ⇒ no se manda ni se anota nada (la fachada lo rechazaría igual): falla común, se reintenta en un minuto.
+    if (user.platformMigrating === true) { await _sorteoPayErrSet(a, req.user.username, 'la cuenta se está mudando: no se movió nada'); return res.status(502).json({ error: 'La cuenta del cliente se está actualizando (mudanza): no se movió nada. Reintentá en un minuto.', code: 'migrating', ref: a.ref }); }
+    // Plataforma del INTENTO (queda en `sending` / `blocked` / `credited`): para un cliente de la vieja no se agrega ningún campo.
+    const pfTry = _sorteoPlatOf(user); const px = pfTry === 'partner' ? { platform: 'partner', rollAsk: await _sorteoFlowRollover() } : null;
     // 1) `sending` ANTES de mandar la plata (condicional: sigue siendo el ganador y nadie más lo empezó / pagó / bloqueó).
     const F = (k) => 'value.' + a.dk + '.' + k + '.' + uid;
     let claim;
-    try { claim = await Config.collection.updateOne(Object.assign({ key: SORTEO_DRAWS_KEY, [F('sending')]: { $exists: false }, [F('credited')]: { $exists: false }, [F('paid')]: { $exists: false }, [F('blocked')]: { $exists: false } }, a.who), { $set: { [F('sending')]: { at: new Date().toISOString(), by: req.user.username, ref: a.ref, amount } } }); }
+    try { claim = await Config.collection.updateOne(Object.assign({ key: SORTEO_DRAWS_KEY, [F('sending')]: { $exists: false }, [F('credited')]: { $exists: false }, [F('paid')]: { $exists: false }, [F('blocked')]: { $exists: false } }, a.who), { $set: { [F('sending')]: Object.assign({ at: new Date().toISOString(), by: req.user.username, ref: a.ref, amount }, px || {}) } }); }
     catch (e) { logger.error(`[sorteos] premio ${a.ref}: no se pudo anotar el envío (${e.message}); no se mandó nada`); return res.status(503).json({ error: 'No se pudo anotar el pago en la base: no se mandó nada. Probá de nuevo en un minuto.' }); }
     if (!claim || !claim.matchedCount) return res.status(409).json({ error: 'El registro de ese premio cambió (otro admin lo está tocando o ya no es el ganador): recargá la sección. No se mandó nada.' });
     // 2) crédito verificado (una excepción = no se sabe ⇒ ambiguo)
+    // #129b: por la FACHADA, con la reference FIJA del premio (`vip-srt-…`, sólo deduplica en jugaygana.io), el flujo de rollover
+    // `sorteo` y la descripción "REGALO — …" (los tres sólo viajan a jugaygana.io). Cliente de la vieja ⇒ la fachada llama a
+    // `jugaygana.creditUserBalanceVerified(usuario, monto, id, { noRetryAfterAmbiguous: true })`, igual que antes.
     let credit;
-    try { credit = await jugaygana.creditUserBalanceVerified(user.username, amount, user.jugayganaUserId || null, { noRetryAfterAmbiguous: true }); } // #128d: un premio NUNCA se reenvía solo tras un envío sin respuesta
-    catch (e) { credit = { success: false, ambiguous: true, error: e && e.message }; }
-    if (!credit || credit.ambiguous) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, jugaygana.errToString((credit && credit.error) || 'sin respuesta de JUGAYGANA')));
+    try { credit = await plat.creditUserBalanceVerified(user.username, amount, user.jugayganaUserId || null, { reference: a.ref, description: 'REGALO — Premio del sorteo — ' + label, rolloverFlow: 'sorteo', noRetryAfterAmbiguous: true }); } // #128d: un premio NUNCA se reenvía solo tras un envío sin respuesta
+    catch (e) { credit = { success: false, ambiguous: true, threw: true, error: e && e.message }; }
+    // ¿En qué plataforma fue de verdad? La fachada marca `platform:'partner'` en TODO resultado de jugaygana.io; si no, fue la vieja.
+    // (Una excepción no trae plataforma: vale la que se anotó en el intento.)
+    const wasNew = !!(credit && credit.platform === 'partner'); const pxR = wasNew ? { platform: 'partner', rollAsk: Number(credit.rolloverApplied) || (px && px.rollAsk) || 0 } : ((!credit || credit.threw) ? px : null);
+    const freeSending = async (err) => { try { const r = await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY, [F('sending') + '.at']: { $exists: true }, [F('credited')]: { $exists: false } }, { $unset: { [F('sending')]: '' }, $set: { [F('payErr')]: { at: new Date().toISOString(), by: req.user.username, error: err, ref: a.ref } } }); return !!(r && r.matchedCount); } catch (_) { return false; } };
+    // `code:'migrating'` (sin `ambiguous`): la fachada vio el candado de la mudanza y NO tocó ninguna plataforma ⇒ falla común: se
+    // suelta `sending` y se reintenta en un minuto. NO es un premio dudoso (no se bloquea ni se alerta).
+    if (credit && !credit.success && !credit.ambiguous && credit.code === 'migrating') {
+      const freed = await freeSending('la cuenta se está mudando: no se movió nada');
+      return res.status(502).json({ error: 'La cuenta del cliente se está actualizando (mudanza): no se movió nada. Reintentá en un minuto.' + (freed ? '' : ' No se pudo liberar el premio en la base: va a pedir que lo resuelvas con "↩️ No entró".'), code: 'migrating', ref: a.ref });
+    }
+    if (!credit || credit.ambiguous) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, jugaygana.errToString((credit && credit.error) || 'sin respuesta de ' + _sorteoPlatName(pfTry)), false, pxR));
     // #128b: `success:false` sin `ambiguous` NO alcanza para decir "no entró": el último error pudo ser HTML / timeout / red (verificado
     // por saldo, pero con el cliente jugando el saldo se mueve). Sólo es LIMPIO lo de `_sorteoCleanReject`; el resto va a VERIFICAR.
-    if (!credit.success && !_sorteoCleanReject(credit.error, credit)) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, 'JUGAYGANA devolvió un error sin confirmar si el premio entró: ' + jugaygana.errToString(credit.error || 'sin detalle')));
+    // #129b: en jugaygana.io es al revés — todo lo que NO se sabe llega como `ambiguous` (red, 429, 5xx) y un `success:false` sin
+    // `ambiguous` es un rechazo EXPLÍCITO de la plataforma (o un freno local que no envió nada) ⇒ limpio.
+    if (!credit.success && !wasNew && !_sorteoCleanReject(credit.error, credit)) return send(await _sorteoPrizeBlock(a, user, amount, label, req.user, 'JUGAYGANA devolvió un error sin confirmar si el premio entró: ' + jugaygana.errToString(credit.error || 'sin detalle')));
     if (!credit.success) { // rechazo LIMPIO: no se mandó / la plataforma lo rechazó por sesión ⇒ se suelta `sending` y se puede reintentar a mano
       const err = jugaygana.errToString(credit.error || 'rechazado').slice(0, 200);
       let freed = false;
@@ -25328,6 +26833,10 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
     // 3) confirmado ⇒ `credited` enseguida
     const txId = (credit.data && (credit.data.transfer_id || credit.data.transferId)) || null;
     const cr = { at: new Date().toISOString(), by: req.user.username, amount, ref: a.ref, txId, verifiedByBalance: !!credit.verifiedByBalance };
+    // #129b: entró en jugaygana.io ⇒ queda con qué rollover, si la plataforma lo devolvió como ya acreditado con esa reference
+    // (`duplicate` = YA HABÍA ENTRADO: se registra una sola vez) y si se unificó con un bono activo. El monto del premio es SIEMPRE
+    // `amount` (el del acta): `mergedTotal` es el bono unificado entero y sólo se guarda para el aviso.
+    if (wasNew) Object.assign(cr, { platform: 'partner', duplicate: !!credit.duplicate, rolloverApplied: Number(credit.rolloverApplied) || 0, creditedAs: credit.creditedAs || credit.via || null, mergedOld: credit.mergedOld || null, mergedTotal: credit.mergedTotal || null, fallbackReason: credit.fallbackReason || null });
     let cw = null;
     for (let i = 0; i < 3 && !(cw && cw.matchedCount); i++) {
       try { cw = await Config.collection.updateOne({ key: SORTEO_DRAWS_KEY, [F('credited')]: { $exists: false } }, { $set: { [F('credited')]: cr }, $unset: { [F('sending')]: '' } }); if (!cw.matchedCount) break; }
@@ -25337,9 +26846,11 @@ app.post('/api/admin/sorteos/:key/pay', authMiddleware, adminMiddleware, _sorteo
       let again = null; try { again = await _sorteoDrawGet(a.dk); } catch (_) {}
       if (again && again.paid && again.paid[uid]) return res.json({ success: true, alreadyPaid: true, paid: again.paid[uid] });
       if (!(again && again.credited && again.credited[uid])) {
-        logger.error(`[sorteos] premio ${a.ref} ACREDITADO en JUGAYGANA ($${amount} a ${user.username}) pero NO se pudo anotar. Queda BLOQUEADO para resolver con "ya entró".`);
-        await _sorteoPrizeBlock(a, user, amount, label, req.user, 'el premio SÍ se acreditó en JUGAYGANA (confirmado) pero no se pudo anotar en la app: NO volver a acreditar, resolver con "✅ Ya entró"', true); // #128c B1: `blocked.entered` ⇒ "no entró" queda prohibido
-        return res.status(502).json({ error: 'El premio SE ACREDITÓ en JUGAYGANA pero no se pudo anotar en la app. NO lo vuelvas a acreditar: resolvelo con "✅ Ya entró".', code: 'PRIZE_BLOCKED', blocked: true, credited: true, ref: a.ref });
+        const pfR = _sorteoPlatName(wasNew ? 'partner' : null);
+        logger.error(`[sorteos] premio ${a.ref} ACREDITADO en ${pfR} ($${amount} a ${user.username}) pero NO se pudo anotar. Queda BLOQUEADO para resolver con "ya entró".`);
+        _sorteoEnteredMem.set(a.ref, { entered: true, at: cr.at, by: req.user.username, ref: a.ref, amount, platform: wasNew ? 'partner' : 'jugaygana', txId, rollAsk: Number(cr.rolloverApplied) || 0 }); // #129b: desde ya, esta instancia sabe que entró
+        await _sorteoPrizeBlock(a, user, amount, label, req.user, 'el premio SÍ se acreditó en ' + pfR + ' (confirmado) pero no se pudo anotar en la app: NO volver a acreditar, resolver con "✅ Ya entró"', true, { platform: wasNew ? 'partner' : null, rollAsk: Number(cr.rolloverApplied) || 0, txId }); // #128c B1: `blocked.entered` ⇒ "no entró" queda prohibido
+        return res.status(502).json({ error: 'El premio SE ACREDITÓ en ' + pfR + ' pero no se pudo anotar en la app. NO lo vuelvas a acreditar: resolvelo con "✅ Ya entró".', code: 'PRIZE_BLOCKED', blocked: true, credited: true, ref: a.ref });
       }
     }
     return send(await _sorteoPrizeFinish(a, user, amount, label, credit, req.user));
@@ -25366,13 +26877,17 @@ app.post('/api/admin/sorteos/:key/pay-resolve', authMiddleware, adminMiddleware,
     const label = await _sorteoPrizeLabel(d, a); const at = new Date().toISOString();
     const log = { at, by: req.user.username, entered: b.entered, userId: uid, ref: a.ref, amount, was: blk ? String(blk.error || '').slice(0, 200) : 'envío a medias' };
     const stillBlocked = { $or: [{ [F('blocked')]: { $exists: true } }, { [F('sending')]: { $exists: true } }] };
+    const ent = await _sorteoEnteredGet(a.ref); // #129b: marca aparte "la plataforma lo confirmó" (lectura ESTRICTA: si la base falla, no se resuelve nada)
+    const hp = blk || snd || {}; const pfH = _sorteoPlatName((ent && ent.platform) || hp.platform); // plataforma del INTENTO: es donde hay que mirar
     if (b.entered === false) {
       // #128b: un envío anotado hace menos de 20 min puede seguir EN VUELO (el crédito verificado tarda, y el lock dura menos): no se
       // libera todavía. "Ya entró" sí se puede marcar en cualquier momento (no manda plata).
       const sentAt = new Date((snd && snd.at) || (blk && blk.at) || 0).getTime() || 0; const waitMs = sentAt + SORTEO_SENDING_FRESH_MS - Date.now();
       if (waitMs > 0) { const mins = Math.max(1, Math.ceil(waitMs / 60000)); return res.status(409).json({ error: 'El envío de este premio se anotó hace menos de ' + Math.round(SORTEO_SENDING_FRESH_MS / 60000) + ' minutos y todavía puede estar en curso: esperá ' + mins + ' minuto' + (mins === 1 ? '' : 's') + ' y volvé a mirar el saldo del cliente antes de marcar "no entró".', code: 'SENDING_FRESH', waitMin: mins }); }
-      if (blk && blk.entered) return res.status(400).json({ error: 'JUGAYGANA CONFIRMÓ que este premio entró (sólo faltó anotarlo en la app): no se puede marcar como "no entró". Resolvelo con "✅ Ya entró".', code: 'PRIZE_ENTERED' });
-      if (d.credited && d.credited[uid]) return res.status(400).json({ error: 'Ese premio figura ACREDITADO (confirmado por JUGAYGANA): no se puede marcar como "no entró". Tocá 💸 Acreditar para terminar de registrarlo.' });
+      if ((blk && blk.entered) || ent) return res.status(400).json({ error: pfH + ' CONFIRMÓ que este premio entró (sólo faltó anotarlo en la app): no se puede marcar como "no entró". Resolvelo con "✅ Ya entró".', code: 'PRIZE_ENTERED' });
+      if (d.credited && d.credited[uid]) return res.status(400).json({ error: 'Ese premio figura ACREDITADO (confirmado por ' + pfH + '): no se puede marcar como "no entró". Tocá 💸 Acreditar para terminar de registrarlo.' });
+      // #129b: con su movimiento ya registrado en la app tampoco se libera (si entró, es "ya entró").
+      if (await Transaction.findOne({ $or: [{ id: 'srt-' + a.ref }, { type: 'bonus', 'metadata.sorteoRef': a.ref }] }).select('id').lean()) return res.status(400).json({ error: 'Ese premio ya tiene su movimiento registrado en la app (srt-' + a.ref + '): no se puede marcar como "no entró". Si entró, usá "✅ Ya entró".', code: 'PRIZE_ENTERED' });
       const r = await Config.collection.updateOne(Object.assign({ key: SORTEO_DRAWS_KEY, [F('credited')]: { $exists: false }, [F('paid')]: { $exists: false } }, stillBlocked), { $unset: { [F('blocked')]: '', [F('sending')]: '', [F('payErr')]: '' }, $push: { ['value.' + a.dk + '.resolutions']: log } });
       if (!r || !r.matchedCount) return res.status(409).json({ error: 'El registro de ese premio cambió: recargá la sección.' });
       logger.warn(`[sorteos] premio ${a.ref} DESBLOQUEADO ("no entró") por ${req.user.username}: se puede volver a acreditar`);
@@ -25380,13 +26895,16 @@ app.post('/api/admin/sorteos/:key/pay-resolve', authMiddleware, adminMiddleware,
       return res.json({ success: true, cleared: true });
     }
     // "ya entró": acreditado a mano (sin mandar plata) → Transaction → pagado
-    const cr = { at, by: req.user.username, amount, ref: a.ref, txId: null, resolved: 'entered' };
+    const cr = { at, by: req.user.username, amount, ref: a.ref, txId: (blk && blk.txId) || (ent && ent.txId) || null, resolved: 'entered' };
+    // #129b: el intento fue en jugaygana.io ⇒ el premio queda registrado ahí, con el rollover que se pidió en ese intento.
+    const pfRes = (ent && ent.platform) || hp.platform || null; if (pfRes === 'partner') Object.assign(cr, { platform: 'partner', rolloverApplied: Number((ent && ent.rollAsk) || hp.rollAsk) || 0 });
     const had = !!(d.credited && d.credited[uid]); const upd = { $push: { ['value.' + a.dk + '.resolutions']: log } }; if (!had) upd.$set = { [F('credited')]: cr };
     const r = await Config.collection.updateOne(Object.assign({ key: SORTEO_DRAWS_KEY, [F('paid')]: { $exists: false } }, a.who, had ? {} : stillBlocked), upd);
     if (!r || !r.matchedCount) return res.status(409).json({ error: 'El registro de ese premio cambió: recargá la sección.' });
     logger.warn(`[sorteos] premio ${a.ref} resuelto "YA ENTRÓ" por ${req.user.username}: se marca pagado SIN acreditar`);
-    try { await _emitAdminOnlyChatNote(user.id, user.username, '✅ Premio del ' + label + ': ' + req.user.username + ' verificó en JUGAYGANA que los $' + Number(amount).toLocaleString('es-AR') + ' YA habían entrado. Se marcó pagado sin volver a acreditar.'); } catch (_) {}
-    return send(await _sorteoPrizeFinish(a, user, amount, label, { txId: (d.credited && d.credited[uid] && d.credited[uid].txId) || null, resolved: 'entered' }, req.user));
+    try { await _emitAdminOnlyChatNote(user.id, user.username, '✅ Premio del ' + label + ': ' + req.user.username + ' verificó en ' + pfH + ' que los $' + Number(amount).toLocaleString('es-AR') + ' YA habían entrado. Se marcó pagado sin volver a acreditar.'); } catch (_) {}
+    const crF = (d.credited && d.credited[uid]) || cr;
+    return send(await _sorteoPrizeFinish(a, user, amount, label, Object.assign({ txId: crF.txId || null, resolved: 'entered' }, crF.platform === 'partner' ? { success: true, platform: 'partner', duplicate: !!crF.duplicate, rolloverApplied: Number(crF.rolloverApplied) || 0, creditedAs: crF.creditedAs || null, mergedOld: crF.mergedOld || null, mergedTotal: crF.mergedTotal || null } : {}), req.user));
   } catch (e) { logger.error('[sorteos] pay-resolve: ' + e.message); res.status(500).json({ error: 'Error del servidor' }); }
   finally { _sorteoLockDrop('pay-' + a.ref, owner).catch(() => {}); }
 });

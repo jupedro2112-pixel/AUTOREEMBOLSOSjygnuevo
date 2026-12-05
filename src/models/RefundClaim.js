@@ -76,6 +76,8 @@ const refundClaimSchema = new mongoose.Schema({
     default: null,
     index: true
   },
+  // #129 (réplica #151 de AUTOREEMBOLSOSjygactivo): la acreditación quedó AMBIGUA (la plataforma no confirmó) → un agente verifica a mano. La reserva NO se libera.
+  verifyPending: { type: Boolean, default: false },
   claimedAt: { 
     type: Date, 
     default: Date.now, 

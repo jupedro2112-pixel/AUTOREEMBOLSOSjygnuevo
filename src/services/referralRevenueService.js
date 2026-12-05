@@ -609,6 +609,9 @@ function parseRoyaltyResponse(data, username, periodKey) {
 
     return {
       success: true,
+      // #129 (replica #225b de AUTOREEMBOLSOSjygactivo; solo informativo, no cambia nada para reembolsos/referidos): la respuesta
+      // traia de verdad `totals.ARS`? Sin totales los montos de abajo son 0 "por defecto", no un 0 leido. Lo usa `plat.getOldWagered`.
+      totalsFound: !!(inner && inner.totals && inner.totals[currency] && typeof inner.totals[currency] === 'object'),
       username,
       period: periodKey,
       currency,
@@ -749,5 +752,7 @@ async function getUserWageredForDateRange(username, jugayganaUserId, fromDate, t
 module.exports = {
   getUserRevenueForPeriod,
   getUserNetwinForDateRange,
-  getUserWageredForDateRange
+  getUserWageredForDateRange,
+  // #129 (mudanza): `plat.oldDayEnd` pregunta el formato de fechas activo. Acá es FIJO (epoch en segundos, ver REVENUE_DATE_FORMAT).
+  getDateFormat: () => REVENUE_DATE_FORMAT
 };

@@ -74,7 +74,7 @@ function normalize(saved) {
   const d = defaults(); const s = saved && typeof saved === 'object' ? saved : {};
   const out = Object.assign({}, d, s);
   out.requirements = Object.assign({}, d.requirements, s.requirements || {}); out.requirements.telegram = out.requirements.telegram === true; // Comunidad: sólo si el admin lo tilda (el server lo ignora si no hay link cargado)
-  delete out.payout; // JUGAYGANA no tiene rollover: los premios en plata van al saldo tal cual
+  delete out.payout; // el rollover de un premio NO se configura acá: el server lo completa por cliente DESPUÉS de normalizar (`_sorteoCfgForUser`, sólo jugaygana.io — #129b)
   out.nudge = Object.assign({}, d.nudge, s.nudge || {}); out.nudge.enabled = out.nudge.enabled !== false;
   for (const k of ['mensual', 'gran']) {
     out[k] = Object.assign({}, d[k], s[k] || {}); out[k].key = k;
@@ -205,6 +205,15 @@ function extraShuffle(list, seed, drawKey) {
 function idHash(userId, salt) { return crypto.createHash('sha256').update('srt|' + String(salt || '') + '|' + String(userId)).digest('hex').slice(0, 16); }
 // Cómo se acredita un premio en plata (JUGAYGANA no tiene bonos con condiciones: va al saldo).
 const PRIZE_CREDIT_TEXT = 'se acreditan directamente en tu saldo';
+// #129b (mudanza, réplica #225 de AUTOREEMBOLSOS): texto honesto de cómo entra un premio en plata para ESE cliente. El rollover sólo
+// existe en jugaygana.io (flujo `sorteo` de COMANDOS → Rollover de regalos): `x` = el que le toca hoy (0 si está en la JUGAYGANA vieja),
+// `ifX` = el que le tocaría si su cuenta pasa a la plataforma nueva ANTES de cobrar. Con los dos en 0 es el texto de siempre.
+function prizeRolloverText(x, ifX) {
+  const n = Math.max(0, Math.round(Number(x) || 0)); const m = Math.max(0, Math.round(Number(ifX) || 0));
+  if (n) return 'se acreditan como regalo con ROLLOVER x' + n + ' (para retirarlos hay que apostarlos ' + n + ' veces; las apuestas en deportes no suman)';
+  if (m) return 'se acreditan en tu saldo; hoy tu cuenta los recibe sin rollover, pero si al momento de cobrarlo tu cuenta ya pasó a la plataforma nueva entran como regalo con ROLLOVER x' + m + ' (para retirarlos hay que apostarlos ' + m + ' veces; las apuestas en deportes no suman)';
+  return PRIZE_CREDIT_TEXT;
+}
 function listHash(items) { return crypto.createHash('sha256').update((items || []).map(String).join(',')).digest('hex'); }
 const _artHour = (now) => (new Date(now).getUTCHours() + 21) % 24;
 // #271b: ¿se puede publicar la huella / revelar la semilla AHORA? Devuelve el motivo para no hacerlo (o null). Sin "adelantar".
@@ -272,7 +281,7 @@ function terms(cfg, which, now, brand) {
   if (s.extra && s.extra.enabled) { const e = s.extra; const cuantos = (Number(e.per) || 0) > 0 ? e.winners + ' premios de ' + money(e.amount) + ' por cada ' + e.per + ' clientes que cumplan' : e.winners + ' premios de ' + money(e.amount) + ' (' + money(e.amount * e.winners) + ' en total)';
     out.push({ t: e.title || 'SORTEO EXTRA', d: 'Es un EXTRA de ' + money(e.amount * e.winners) + ', aparte de los premios de este sorteo: ' + extraWho(e, extraSpan(which)) + ' participan del sorteo AL AZAR de ' + cuantos + '. Cada cliente que cumple entra una sola vez. Al cierre se congela la lista y se publican su HUELLA y su cantidad; al menos ' + MIN_GAP_H + ' h después se revela la semilla y la lista se mezcla con sha256(semilla + "|" + sorteo + "|shuffle"): los primeros de la mezcla ganan. El premio se acredita en tu saldo.' }); }
   out.push({ t: 'Cómo se sortea (verificable)', d: 'Al publicar la HUELLA (sha256) de una semilla secreta se congela la lista de tickets que pueden ganar (los de clientes anotados antes del cierre, sin cuentas bloqueadas, duplicadas ni marcadas) y se publican su cantidad y su huella: eso nos compromete a esa semilla y a esa lista. El día del sorteo se revela la semilla y el ganador es el ticket en la posición sha256(semilla + "|" + sorteo) módulo cantidad de esa lista (ordenada por número): todos los tickets de la lista tienen la misma chance. Con la semilla, cualquiera puede repetir la cuenta.' });
-  out.push({ t: 'Cómo y cuándo se cobra', d: 'Los premios se pagan ' + pay.texto + ' (dentro de los primeros 10 días del mes siguiente al cierre). Los premios en PLATA (quincenales y ' + ((s.extra && s.extra.title) || 'SORTEO EXTRA') + ') ' + PRIZE_CREDIT_TEXT + '. Nuestro Soporte de entrega de premios te escribe por el chat de la app para coordinar. Para cobrar tenés que ser el titular de la cuenta, acreditarlo con tu DNI y tener el celular verificado.' });
+  out.push({ t: 'Cómo y cuándo se cobra', d: 'Los premios se pagan ' + pay.texto + ' (dentro de los primeros 10 días del mes siguiente al cierre). Los premios en PLATA (quincenales y ' + ((s.extra && s.extra.title) || 'SORTEO EXTRA') + ') ' + prizeRolloverText((cfg.payout || {}).rolloverX, (cfg.payout || {}).rolloverIf) + '. Nuestro Soporte de entrega de premios te escribe por el chat de la app para coordinar. Para cobrar tenés que ser el titular de la cuenta, acreditarlo con tu DNI y tener el celular verificado.' });
   out.push({ t: 'Requisitos para anotarse', d: 'Tenés que tener ' + reqs + '. Te anotás una sola vez y quedás anotado para todo el sorteo. El ranking y los tickets se calculan para todos los clientes que cargaron y jugaron en el período (con el nombre tapado), pero los premios son sólo para los anotados.' });
   out.push({ t: 'Quiénes participan', d: 'Clientes registrados en la app con al menos una carga real en el período. Una persona = una cuenta; las cuentas duplicadas, con jugadas irregulares o marcadas por el radar de estafas quedan afuera.' });
   out.push({ t: 'Actualización y transparencia', d: 'El ranking y los tickets se actualizan varias veces por día con lo apostado que informa el casino hasta ese momento (lo que jugaste recién puede tardar unas horas en verse; al cierre se toma la lectura final de cada jugador). Cada jugador ve su puesto, sus puntos y sus números en todo momento; los demás aparecen con el nombre tapado. Al cierre se congela y se publica tal cual.' });
@@ -306,4 +315,4 @@ function explainVars(cfg, now) {
     pago: payWindow(pm.end).texto + ' (dentro de los primeros 10 días del mes siguiente al cierre)', extra: extras.length ? extras.join('\n\n') + '\n\n' : '' };
 }
 
-module.exports = { PRIZE_CREDIT_TEXT, EXTRA_METHOD, extraShuffle, idHash, pubHour, FREEZE_H, FINAL_WAIT_H, REVEAL_H, MIN_GAP_H, MID_REVEAL_HOUR, periodOfKey, prevPeriod, drawIndex, listHash, commitBlock, revealBlock, drawKey, extraKey, prizeRef, explainVars, defaults, normalize, periodOf, mask, weekOf, computePoints, commitHash, newSeed, drawNumber, midDrawDates, extraWinners, extraWho, extraSpan, rulesText, terms, payWindow, artDay, monthOf, fmtDay, money, DAY };
+module.exports = { PRIZE_CREDIT_TEXT, prizeRolloverText, EXTRA_METHOD, extraShuffle, idHash, pubHour, FREEZE_H, FINAL_WAIT_H, REVEAL_H, MIN_GAP_H, MID_REVEAL_HOUR, periodOfKey, prevPeriod, drawIndex, listHash, commitBlock, revealBlock, drawKey, extraKey, prizeRef, explainVars, defaults, normalize, periodOf, mask, weekOf, computePoints, commitHash, newSeed, drawNumber, midDrawDates, extraWinners, extraWho, extraSpan, rulesText, terms, payWindow, artDay, monthOf, fmtDay, money, DAY };

@@ -39,23 +39,33 @@ const ctx = {
   User: { findOne: () => lean(() => S.fresh) },
   PromoBonus: { findOne: () => lean(() => S.promo) },
   _installBonusDeviceFree: async () => S.deviceFree,
-  jugayganaMovements: { getUserBalance: () => (S.balanceHang ? new Promise(() => {}) : Promise.resolve(S.balance)) },
+  // #129b (mudanza): el saldo previo se lee por la FACHADA (`plat.getUserBalance`: para un usuario de la JUGAYGANA vieja devuelve lo
+  // mismo que `jugayganaMovements.getUserBalance`). El doble es el de antes, colgado de `plat`; el cliente directo ya no se puede usar.
+  jugayganaMovements: { getUserBalance: () => { throw new Error('el bono general lee el saldo por plat.getUserBalance (#129b)'); } },
+  bonusRollover: require('../src/utils/bonusRollover'),
+  girox: { getPlatformConfig: async () => { S.pcfgCalls = (S.pcfgCalls || 0) + 1; if (S.pcfg === 'throw') throw new Error('red'); return S.pcfg ? { success: true, config: S.pcfg } : { success: false }; } },
+  // #129 (mudanza): el bono se acredita por la FACHADA (`plat.creditUserBalanceVerified`: para un usuario de la JUGAYGANA vieja
+  // llama a `jugaygana.creditUserBalanceVerified` con los mismos argumentos). El stub es el mismo de antes, colgado de `plat`.
+  plat: {
+    getUserBalance: (u) => { S.balanceAsked = u; return S.balanceHang ? new Promise(() => {}) : (S.balance === 'reject' ? Promise.reject(new Error('db')) : Promise.resolve(S.balance)); },
+    creditUserBalanceVerified: (...a) => { S.creditCalls++; S.creditArgs = a; return typeof S.credit === 'function' ? S.credit() : Promise.resolve(S.credit); }
+  },
   jugaygana: {
-    creditUserBalanceVerified: (...a) => { S.creditCalls++; S.creditArgs = a; return typeof S.credit === 'function' ? S.credit() : Promise.resolve(S.credit); },
     errToString: (e) => String(e && e.message ? e.message : e)
   },
   _recordAppliedBonusTx: async (o) => { S.txs.push(o); return { id: 'tx' }; },
+  uuidv4: () => 'tx-' + (S.realTx ? S.realTx.length : 0), Transaction: { create: async (d) => { (S.realTx = S.realTx || []).push(d); return d; }, updateOne: async (f, u) => { (S.traces = S.traces || []).push({ f, u }); return { matchedCount: 1 }; } },
   _emitAdminOnlyChatNote: async (uid, un, txt) => { S.notes.push(txt); },
-  _alertMoneyAmbiguous: async (c, uid, un, amt) => { S.alerts.push({ c, amt }); }
+  _alertMoneyAmbiguous: async (c, uid, un, amt, err, pf) => { S.alerts.push({ c, amt, pf }); }
 };
 vm.createContext(ctx);
 const constM = /const GENERAL_DEPOSIT_BONUS_DEFAULT = (\{[^\n]*\});/.exec(src);
 t('existe GENERAL_DEPOSIT_BONUS_DEFAULT', !!constM);
 vm.runInContext('const GENERAL_BONUS_BALANCE_TIMEOUT_MS = 3000;\nconst GENERAL_DEPOSIT_BONUS_DEFAULT = ' + constM[1] + ';\n' +
   ['_generalBonusUntilMs', 'getGeneralDepositBonusConfig', '_generalBonusAmount', '_generalBonusRuleText', '_peekAutoBonusCompetitor',
-    '_generalBonusPlan', '_applyGeneralBonusOnDeposit', '_loteCfgFor', '_loteBonusAmount', '_hgcashFirstBonusAmount', '_argMinuteOfDay',
-    '_inDailyWindow', '_rouletteHasAppInstalled'].map(cut).join('\n') +
-  '\nthis.api = { _generalBonusUntilMs, getGeneralDepositBonusConfig, _generalBonusAmount, _peekAutoBonusCompetitor, _generalBonusPlan, _applyGeneralBonusOnDeposit, GENERAL_DEPOSIT_BONUS_DEFAULT };', ctx);
+    '_generalBonusPlan', '_applyGeneralBonusOnDeposit', '_generalBonusTrace', '_generalBonusPartnerAdjust', '_loteCfgFor', '_loteBonusAmount', '_hgcashFirstBonusAmount', '_argMinuteOfDay',
+    '_inDailyWindow', '_rouletteHasAppInstalled', '_giftMetaFields'].map(cut).join('\n') + '\nconst _recordAppliedBonusTxReal = ' + cut('_recordAppliedBonusTx').replace('async function _recordAppliedBonusTx(', 'async function (') + ';' +
+  '\nthis.api = { _generalBonusUntilMs, getGeneralDepositBonusConfig, _generalBonusAmount, _peekAutoBonusCompetitor, _generalBonusPlan, _applyGeneralBonusOnDeposit, GENERAL_DEPOSIT_BONUS_DEFAULT, _recordAppliedBonusTxReal };', ctx);
 const A = ctx.api;
 
 (async () => {
@@ -95,7 +105,13 @@ const A = ctx.api;
   c = await A.getGeneralDepositBonusConfig();
   t('con fecha futura: activo', c.active === true && c.pct === 20);
   t('saldo máximo inválido ⇒ 0 (no mira)', c.maxBalanceArs === 0);
-  t('no hay rollover en JUGAYGANA (el campo no existe en la config)', !('rolloverX' in c));
+  t('#129b rollover propio del bono general (solo jugaygana.io): se lee de la config', c.rolloverX === 5);
+  S.cfg = { enabled: true, pct: 20, untilDate: future };
+  t('#129b sin rollover propio ⇒ null (= el del flujo bonoAuto)', (await A.getGeneralDepositBonusConfig()).rolloverX === null && A.GENERAL_DEPOSIT_BONUS_DEFAULT.rolloverX === null);
+  S.cfg = { enabled: true, pct: 20, untilDate: future, rolloverX: 7 };
+  t('#129b rollover fuera de las opciones del panel ⇒ null', (await A.getGeneralDepositBonusConfig()).rolloverX === null);
+  S.cfg = { enabled: true, pct: 20, untilDate: future, rolloverX: 0 };
+  t('#129b rollover 0 = sin rollover (válido)', (await A.getGeneralDepositBonusConfig()).rolloverX === 0);
   S.cfg = { enabled: true, pct: 900, untilDate: future };
   t('% fuera de rango ⇒ el de fábrica', (await A.getGeneralDepositBonusConfig()).pct === 20);
 
@@ -183,19 +199,134 @@ const A = ctx.api;
   r = await A._applyGeneralBonusOnDeposit({ user, amount: 10000, plan, origin: 'manual' });
   t('fallo LIMPIO ⇒ failed + nota "aplicalo a mano", sin alerta', r.status === 'failed' && S.alerts.length === 0 && S.notes.some((n) => /NO se pudo acreditar/.test(n)) && S.creditCalls === 1);
 
+  // ── #129b MUDANZA: un usuario MUDADO a jugaygana.io (y el de la vieja EXACTAMENTE igual) ──
+  {
+    const mud = { id: 'u2', username: 'mudado', jugayganaUserId: 9, platform: 'partner' };
+    const old = { id: 'u1', username: 'pepe', jugayganaUserId: 7, platform: 'jugaygana' };
+    base(); S.pcfg = null; S.pcfgCalls = 0; S.cfg = { enabled: true, pct: 20, capArs: 0, excessPct: 0, untilDate: future, maxBalanceArs: 500, rolloverX: 5 };
+    // de la vieja: no se consulta jugaygana.io; el saldo sale de la fachada; el rollover propio viaja en el plan (la fachada lo ignora en la vieja)
+    S.balance = { success: true, balance: 100 };
+    let q = await A._generalBonusPlan(old, 10000, { origin: 'manual' });
+    t('#129b vieja: gana igual que siempre, sin consultar la config de jugaygana.io', q.win === true && q.amount === 2000 && S.pcfgCalls === 0 && S.balanceAsked === 'pepe' && !q.clipNote && !q.belowMinNote);
+    S.balance = null; q = await A._generalBonusPlan(old, 10000, { origin: 'manual' });
+    t('#129b vieja: la nota "SIN revisar" es la de siempre (JUGAYGANA)', q.win === true && /\(JUGAYGANA no respondió a tiempo o no informó el saldo\)\. El bono solo corresponde con saldo menor a \$500: si querés, revisalo en JUGAYGANA\.$/.test(q.uncheckedNote || ''));
+    // mudado: saldo por la fachada
+    S.balance = { success: true, balance: 800, available: 0, platform: 'partner' };
+    q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: saldo de jugaygana.io ≥ tope ⇒ sin general + nota', q.win === false && /tenía \$800/.test(q.skippedNote || '') && S.balanceAsked === 'mudado');
+    S.balance = { success: true, balance: 0, available: 0, migrating: true, platform: 'migrating' };
+    q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b cuenta MUDÁNDOSE: el saldo no es confiable ⇒ va CON el bono y "SIN revisar" (nunca como $0 ni como saldo alto)', q.win === true && !q.skippedNote && /la cuenta se está mudando de plataforma/.test(q.uncheckedNote || ''));
+    S.balance = { success: true, balance: 99999, migrating: true };
+    q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b cuenta MUDÁNDOSE con "saldo" alto: tampoco se saltea el bono por ese número', q.win === true && !q.skippedNote && !!q.uncheckedNote);
+    S.balance = 'reject'; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: lectura que falla ⇒ va CON el bono y avisa (jugaygana.io)', q.win === true && /jugaygana\.io no respondió/.test(q.uncheckedNote || ''));
+    S.balanceHang = true; const tq = Date.now(); q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' }); S.balanceHang = false;
+    t('#129b mudado: mismo tope de 3 s en la lectura de saldo', q.win === true && !!q.uncheckedNote && Date.now() - tq < 2000);
+    // límites de bono de jugaygana.io (bonus.fixed_min / fixed_max)
+    S.balance = { success: true, balance: 10 }; S.pcfg = { bonus: { fixed_min: 3000, fixed_max: 50000, multipliers: [1, 3, 5, 10] } };
+    q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: bono menor al mínimo de jugaygana.io ⇒ sin general + nota', q.win === false && q.amount === 0 && /menor al mínimo de bono que acepta jugaygana\.io \(\$3\.000\)/.test(q.belowMinNote || ''));
+    q = await A._generalBonusPlan(old, 10000, { origin: 'manual' });
+    t('#129b vieja: esos límites NO aplican', q.win === true && q.amount === 2000 && !q.belowMinNote);
+    S.pcfg = { bonus: { fixed_min: 100, fixed_max: 1500, multipliers: [1, 3, 5, 10] } };
+    q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: bono mayor al máximo ⇒ se recorta al máximo + nota', q.win === true && q.amount === 1500 && /como máximo \$1\.500 de bono/.test(q.clipNote || ''));
+    q = await A._generalBonusPlan(mud, 10000, { origin: 'manual', agentBonus: 1800 });
+    t('#129b mudado: recortado ya no supera al bonus del cajero ⇒ queda el del cajero', q.win === false && !q.clipNote);
+    S.balance = { success: true, balance: 800 }; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: salteado por saldo ⇒ sin nota de recorte', q.win === false && !!q.skippedNote && !q.clipNote);
+    S.pcfg = 'throw'; S.balance = { success: true, balance: 10 }; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: config de jugaygana.io ilegible ⇒ se manda como está', q.win === true && q.amount === 2000 && !q.clipNote);
+    // rollover propio ajustado al permitido
+    S.pcfg = { bonus: { fixed_min: 0, fixed_max: 0, multipliers: [10, 20] } }; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: rollover propio x5 no permitido ⇒ el permitido más cercano hacia arriba (x10)', q.win === true && q.rolloverX === 10);
+    S.pcfg = { bonus: { multipliers: [1, 3, 5, 10] } }; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' });
+    t('#129b mudado: rollover propio x5 permitido ⇒ x5', q.rolloverX === 5);
+    S.cfg.rolloverX = 0; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' }); t('#129b rollover propio 0 ⇒ 0 (sin rollover)', q.win === true && q.rolloverX === 0);
+    delete S.cfg.rolloverX; q = await A._generalBonusPlan(mud, 10000, { origin: 'manual' }); t('#129b sin rollover propio ⇒ null (decide el flujo bonoAuto)', q.win === true && q.rolloverX === null);
+    // usuario sin el campo `platform` (el llamador no lo trajo) ⇒ se lee
+    S.fresh = { id: 'u2', username: 'mudado', platform: 'partner' }; S.pcfg = { bonus: { fixed_min: 3000 } };
+    q = await A._generalBonusPlan({ id: 'u2', username: 'mudado' }, 10000, { origin: 'manual' });
+    t('#129b sin `platform` en el objeto ⇒ se lee del User (mudado: aplica el mínimo)', q.win === false && !!q.belowMinNote);
+    S.pcfg = null;
+    // crédito: por la fachada, con reference estable, descripción que empieza por el TIPO y el rollover propio
+    base(); S.credit = { success: true, platform: 'partner', creditedAs: 'bonus', rolloverApplied: 5, mergedOld: 4000, mergedTotal: 6000, data: {} };
+    const planM = { win: true, amount: 2000, pct: 20, rule: '20% de la carga', beat: { kind: null, amount: 0 }, rolloverX: 5 };
+    let rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: planM, origin: 'hgcash', depositTxId: 'D9', movementId: 'M9' });
+    const op = S.creditArgs[3] || {};
+    t('#129b crédito por la fachada: reference estable + rolloverFlow bonoAuto + rollover propio', S.creditCalls === 1 && S.creditArgs[0] === 'mudado' && S.creditArgs[1] === 2000 && op.reference === 'vip-genbono-D9' && op.rolloverFlow === 'bonoAuto' && op.rolloverX === 5);
+    t('#129b la descripción empieza por el TIPO en mayúsculas', /^BONO general de carga — 20% \(20% de la carga\) sobre una carga de \$10\.000 \(carga automática\)$/.test(op.description || ''));
+    t('#129b UNIFICADO: el monto contable es el PEDIDO, nunca mergedTotal', rr.applied && rr.amount === 2000 && S.txs[0].bonusAmount === 2000 && rr.credit && rr.credit.mergedTotal === 6000);
+    t('#129b la Transaction recibe _giftMetaFields(resultado)', S.txs[0].giftMeta && S.txs[0].giftMeta.creditedAs === 'bonus' && S.txs[0].giftMeta.mergedBonus === 4000);
+    const realTx = await A._recordAppliedBonusTxReal(S.txs[0]);
+    t('#129b _recordAppliedBonusTx guarda creditedAs / mergedBonus en la metadata', realTx && realTx.amount === 2000 && realTx.metadata.source === 'general_deposit_bonus' && realTx.metadata.creditedAs === 'bonus' && realTx.metadata.mergedBonus === 4000 && realTx.metadata.movementId === 'M9');
+    base(); S.credit = { success: true, data: { transfer_id: 'T2' } };
+    rr = await A._applyGeneralBonusOnDeposit({ user: old, amount: 10000, plan: Object.assign({}, planM, { rolloverX: null }), origin: 'manual', depositTxId: 'D8' });
+    t('#129b vieja: sin rollover propio no se manda `rolloverX`; la Transaction no lleva campos de regalo', rr.applied && !('rolloverX' in (S.creditArgs[3] || {})) && JSON.stringify(S.txs[0].giftMeta) === '{}');
+    const oldTx = await A._recordAppliedBonusTxReal(S.txs[0]);
+    t('#129b vieja: metadata de la Transaction igual que antes', JSON.stringify(Object.keys(oldTx.metadata).sort()) === JSON.stringify(['appliedOnDeposit', 'depositAmount', 'depositTxId', 'label', 'pct', 'source']));
+    base(); S.credit = { success: false, code: 'migrating', migrating: true, error: 'La cuenta se está actualizando' };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: planM, origin: 'manual', depositTxId: 'D7' });
+    t('#129b `code:migrating` ⇒ fallo común (no se movió nada): nota "aplicalo a mano", sin alerta ni reintento', rr.status === 'failed' && !rr.applied && S.alerts.length === 0 && S.creditCalls === 1 && S.txs.length === 0 && S.notes.some((n) => /NO se pudo acreditar/.test(n)));
+    base(); S.credit = { success: false, ambiguous: true, platform: 'partner', error: 'jugaygana.io no confirmó' };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: planM, origin: 'manual', depositTxId: 'D6' });
+    t('#129b AMBIGUO en jugaygana.io ⇒ alerta 🛑, sin reintento ni Transaction', rr.status === 'ambiguous' && S.alerts.length === 1 && S.creditCalls === 1 && S.txs.length === 0);
+    base(); S.credit = { success: true, duplicate: true, platform: 'partner', creditedAs: 'bonus', rolloverApplied: 5, data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: planM, origin: 'manual', depositTxId: 'D5' });
+    t('#129b `duplicate` (jugaygana.io ya lo tenía con esa reference) ⇒ aplicado, sin volver a pedir', rr.applied && rr.amount === 2000 && S.creditCalls === 1);
+
+    // ── #129d (M2): el plan se armó con el usuario en la VIEJA y la propia carga lo MUDÓ ⇒ los límites de jugaygana.io se aplican al acreditar
+    const planOld = { win: true, amount: 2000, pct: 20, rule: '20% de la carga', beat: { kind: null, amount: 0 }, rolloverX: 5, partner: false };
+    const wasOld = { id: 'u3', username: 'recienmudado', jugayganaUserId: 11, platform: 'jugaygana' }; // lo que el llamador leyó ANTES de la carga
+    base(); S.fresh = { id: 'u3', username: 'recienmudado', platform: 'partner' }; S.pcfg = { bonus: { fixed_min: 3000 } }; S.credit = { success: true, platform: 'partner', data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: wasOld, amount: 10000, plan: planOld, origin: 'manual', depositTxId: 'DM1' });
+    t('#129d M2 mudado POR la carga + bono menor al mínimo de jugaygana.io ⇒ no se acredita, nota interna, sin alerta', !rr.applied && rr.status === 'failed' && S.creditCalls === 0 && S.alerts.length === 0 && S.notes.some((n) => /se mudó a jugaygana\.io con esta carga/.test(n) && /mínimo/.test(n)));
+    base(); S.fresh = { id: 'u3', username: 'recienmudado', platform: 'partner' }; S.pcfg = { bonus: { fixed_min: 0, fixed_max: 1500, multipliers: [10, 20] } }; S.credit = { success: true, platform: 'partner', data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: wasOld, amount: 10000, plan: planOld, origin: 'manual', depositTxId: 'DM2' });
+    t('#129d M2 mudado POR la carga + bono mayor al máximo ⇒ se recorta al máximo (monto contable = lo acreditado) y avisa', rr.applied && rr.amount === 1500 && S.creditArgs[1] === 1500 && S.txs[0].bonusAmount === 1500 && S.notes.some((n) => /máximo de bono/.test(n)));
+    t('#129d M2 el rollover propio se ajusta al permitido por jugaygana.io (x5 → x10)', (S.creditArgs[3] || {}).rolloverX === 10);
+    base(); S.fresh = { id: 'u3', username: 'recienmudado', platform: 'partner' }; S.pcfg = 'throw'; S.credit = { success: true, platform: 'partner', data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: wasOld, amount: 10000, plan: planOld, origin: 'manual', depositTxId: 'DM3' });
+    t('#129d M2 config de jugaygana.io ilegible ⇒ se manda como está (igual que el plan)', rr.applied && rr.amount === 2000 && (S.creditArgs[3] || {}).rolloverX === 5);
+    base(); S.fresh = { id: 'u1', username: 'pepe', platform: 'jugaygana' }; S.pcfg = { bonus: { fixed_min: 3000, fixed_max: 1500 } }; S.pcfgCalls = 0; S.credit = { success: true, data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: old, amount: 10000, plan: planOld, origin: 'manual', depositTxId: 'DM4' });
+    t('#129d M2 sigue en la VIEJA ⇒ nada cambia (ni se consulta la config de jugaygana.io)', rr.applied && rr.amount === 2000 && S.pcfgCalls === 0);
+    base(); S.fresh = { id: 'u2', username: 'mudado', platform: 'partner' }; S.pcfgCalls = 0; S.credit = { success: true, platform: 'partner', data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: Object.assign({}, planOld, { partner: true }), origin: 'manual', depositTxId: 'DM5' });
+    t('#129d M2 plan armado ya como mudado ⇒ no se ajusta dos veces', rr.applied && rr.amount === 2000 && S.pcfgCalls === 0);
+    S.pcfg = null;
+    // ── #129d (B6): rastro durable en la Transaction de la carga + reference en la alerta
+    base(); S.traces = []; S.credit = { success: false, ambiguous: true, platform: 'partner', error: 'jugaygana.io no confirmó' };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: Object.assign({}, planM, { partner: true }), origin: 'hgcash', depositTxId: 'DB6', movementId: 'MB6' });
+    let tr = S.traces[0] && S.traces[0].u.$set['metadata.generalBonus'];
+    t('#129d B6 AMBIGUO ⇒ metadata.generalBonus { status, amount, reference } en la carga', rr.status === 'ambiguous' && S.traces.length === 1 && S.traces[0].f.id === 'DB6' && tr.status === 'ambiguous' && tr.amount === 2000 && tr.reference === 'vip-genbono-DB6');
+    t('#129d B6 la alerta lleva la reference y la plataforma', S.alerts.length === 1 && /ref vip-genbono-DB6/.test(S.alerts[0].c) && S.alerts[0].pf === 'partner');
+    base(); S.traces = []; S.credit = { success: false, error: 'rechazado' };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: Object.assign({}, planM, { partner: true }), origin: 'hgcash', depositTxId: 'DB7', movementId: 'MB7' });
+    tr = S.traces[0] && S.traces[0].u.$set['metadata.generalBonus'];
+    t('#129d B6 fallo LIMPIO ⇒ rastro `failed` en la carga', rr.status === 'failed' && tr && tr.status === 'failed' && tr.amount === 2000);
+    // ── #129d (B2): en la carga por banco la reference sale de la llave de la transferencia, no del id de la corrida
+    base(); S.credit = { success: true, platform: 'partner', data: {} };
+    rr = await A._applyGeneralBonusOnDeposit({ user: mud, amount: 10000, plan: Object.assign({}, planM, { partner: true }), origin: 'hgcash', depositTxId: 'uuid-de-esta-corrida', movementId: 'MB2', refBase: 'hg-a1-MB2' });
+    t('#129d B2 reference estable por transferencia (`refBase`)', (S.creditArgs[3] || {}).reference === 'vip-genbono-hg-a1-MB2');
+  }
+
   // ── enganche en los llamadores (estático) ──
   const dI = src.indexOf("app.post('/api/admin/deposit'");
   const dep = src.slice(dI, src.indexOf("app.get('/api/admin/balance/:username'", dI));
-  t('manual: el plan se decide ANTES de la carga', dep.indexOf('_generalBonusPlan(') > 0 && dep.indexOf('_generalBonusPlan(') < dep.indexOf('jugaygana.depositToUser('));
-  t('manual: el general reemplaza al bonus menor del cajero (no se cargan los dos)', /if \(_gbWin && bonusRequested\) \{[\s\S]{0,300}bonus = 0; bonusRequested = false;/.test(dep) && dep.indexOf('if (_gbWin && bonusRequested)') < dep.indexOf('jugaygana.creditUserBalance('));
-  t('manual: ruleta / historia / lote NO corren si ganó el general', /if \(!bonusRequested && !_gbWin\) \{\s*try \{\s*const _rCtx/.test(dep) && dep.includes('if (!bonusRequested && !_gbWin && !_rouletteBusy) {') && dep.includes('if (!bonusRequested && !_gbWin && !_rouletteBusy && !_storyBusy) {'));
+  t('manual: el plan se decide ANTES de la carga', dep.indexOf('_generalBonusPlan(') > 0 && dep.indexOf('_generalBonusPlan(') < dep.indexOf('plat.depositToUser(') && dep.indexOf('plat.depositToUser(') > 0 && !dep.includes('jugaygana.depositToUser('));
+  t('manual: el general reemplaza al bonus menor del cajero (no se cargan los dos)', /if \(_gbWin && bonusRequested\) \{[\s\S]{0,300}bonus = 0; bonusRequested = false;/.test(dep) && dep.indexOf('if (_gbWin && bonusRequested)') < dep.indexOf('plat.creditUserBalance(') && dep.indexOf('plat.creditUserBalance(') > 0 && !dep.includes('jugaygana.creditUserBalance('));
+  t('manual: ruleta / historia / lote NO corren si ganó el general', /if \(!bonusRequested && !_gbWin\) \{\s*try \{\s*const _rCtx/.test(dep) && dep.includes('if (!bonusRequested && !_gbWin && !_rouletteBusy && !_autoBonusAmbiguous) {') && dep.includes('if (!bonusRequested && !_gbWin && !_rouletteBusy && !_storyBusy && !_autoBonusAmbiguous) {')); // #129d (B1): la condición sumó `!_autoBonusAmbiguous` (más estricta)
+  t('#129d B1 manual: un % de ruleta / historia AMBIGUO frena los bonos automáticos siguientes', /else if \(_rRes && _rRes\.status === 'ambiguous'\) \{\s*_autoBonusAmbiguous = 'roulette';/.test(dep) && /else if \(_sRes && _sRes\.status === 'ambiguous'\) \{\s*_autoBonusAmbiguous = 'story';/.test(dep));
   t('manual: el general no gasta la promo, la ruleta, la historia ni el fueguito', dep.includes('!_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim) {\n        try {\n          await PromoBonus.findOneAndUpdate(') && dep.includes('bonusActuallyApplied && !_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim) {'));
   t('manual: no se duplica la Transaction del bono (general ni historia)', dep.includes('bonusJgResult?.success && !_loteClaim && !_rouletteClaim && !_storyClaim && !_generalClaim'));
   t('manual: el toast "reintentá el bonus" solo con fallo LIMPIO del general', dep.includes("_gbReplacedAgent > 0 && _generalStatus === 'failed'"));
   t('manual: el aviso "sin general por saldo" sale aunque vaya otro bono', /if \(_gbPlan && _gbPlan\.skippedNote\) _emitAdminOnlyChatNote/.test(dep));
   const hI = src.indexOf('async function hgcashAutoCarga(');
   const hg = src.slice(hI, src.indexOf('\nasync function ', hI + 10));
-  t('hgcash: el plan se decide ANTES de la carga y después del candado de la transferencia', hg.indexOf('_generalBonusPlan(') > hg.indexOf('HgcashCharge.create(') && hg.indexOf('_generalBonusPlan(') < hg.indexOf('jugaygana.depositToUser('));
+  t('hgcash: el plan se decide ANTES de la carga y después del candado de la transferencia', hg.indexOf('_generalBonusPlan(') > hg.indexOf('HgcashCharge.create(') && hg.indexOf('_generalBonusPlan(') < hg.indexOf('plat.depositToUser(') && hg.indexOf('plat.depositToUser(') > 0 && !hg.includes('jugaygana.depositToUser('));
   t('hgcash: con el general NO se llama al bono app', /if \(!_hgGbWin\) \{\s*try \{ appBonus = await _hgcashApplyAppBonus/.test(hg));
   t('hgcash: con el general (aplicado o no) se bloquea el resto de la cascada', /blockOthers: true \}\s*: \{ applied: false, amount: 0, pct: 0, kind: null, blockOthers: true \}/.test(hg) && hg.includes('if (!appBonus.applied && !appBonus.blockOthers) { // #127'));
   t('hgcash: el general se aplica DESPUÉS de dejar la carga acreditada', hg.indexOf('charged = true') < hg.indexOf('_applyGeneralBonusOnDeposit('));
@@ -245,7 +376,9 @@ const A = ctx.api;
       User: { findOneAndUpdate: async () => ({ id: 'u1' }), updateOne: async () => { H.updates++; } },
       Transaction: { create: async () => { if (H.txThrows) throw new Error('mongo caído'); H.txs++; } },
       uuidv4: () => 'id',
-      jugaygana: { creditUserBalanceVerified: async () => { H.creditCalls++; return typeof H.credit === 'function' ? H.credit() : H.credit; }, errToString: (e) => String(e) },
+      plat: { creditUserBalanceVerified: async () => { H.creditCalls++; return typeof H.credit === 'function' ? H.credit() : H.credit; } }, // #129: por la fachada
+      _giftMetaFields: () => ({}), // #129: marca de jugaygana.io en la Transaction (vacía para la JUGAYGANA vieja)
+      jugaygana: { errToString: (e) => String(e) },
       _alertMoneyAmbiguous: async (...a) => { H.alerts.push(a); },
       _emitAdminOnlyChatNote: async (u, n, txt) => { H.notes.push(txt); }
     };

@@ -79,6 +79,11 @@ const ev = R.explainVars(cfg, new Date('2026-12-20T15:00:00Z')); for (const k of
     assert.ok(/total de tus apuestas en el casino/.test(tt) && /regalos y bonos no suman/i.test(tt), 'las Bases dicen qué cuenta'); assert.ok(/varias veces por día/.test(tt) && !/cada hora/.test(tt), 'no promete actualización cada hora');
     assert.ok(!/plata real|1girox|BUFFALO|PICA|Comunidad|Telegram/i.test(tt), 'sin textos de otra app (' + k + ')'); assert.ok(/VIPCARGAS/.test(tt), 'marca de esta app'); }
   const ev2 = R.explainVars(R.normalize({}), new Date('2026-12-15T15:00:00Z')); assert.ok(!/rollover|plata real|Comunidad/i.test(Object.values(ev2).join(' ')), 'explicación sin rollover');
-  assert.strictEqual(typeof R.prizeRolloverText, 'undefined'); assert.ok(R.PRIZE_CREDIT_TEXT);
+  assert.ok(R.PRIZE_CREDIT_TEXT); assert.strictEqual(R.prizeRolloverText(0, 0), R.PRIZE_CREDIT_TEXT, '#129b: sin rollover (JUGAYGANA vieja) el texto es el de siempre');
+  // #129b (mudanza): el rollover de un premio lo pone el SERVER por cliente después de normalizar (sólo jugaygana.io); desde la config no se puede.
+  { const base = R.normalize({}); const tOf = (payout) => R.terms(Object.assign({}, base, payout ? { payout } : {}), 'mensual', new Date('2026-12-15T15:00:00Z'), 'VIPCARGAS').map((x) => x.d).join(' ');
+    assert.ok(!/rollover/i.test(tOf(null)) && !/rollover/i.test(tOf({ rolloverX: 0, rolloverIf: 0 })), 'cliente de la vieja sin mudanza: sin rollover');
+    assert.ok(/ROLLOVER x5 \(para retirarlos hay que apostarlos 5 veces/.test(tOf({ rolloverX: 5, rolloverIf: 0 })), 'mudado: rollover real');
+    assert.ok(/hoy tu cuenta los recibe sin rollover, pero si al momento de cobrarlo tu cuenta ya pasó a la plataforma nueva entran como regalo con ROLLOVER x3/.test(tOf({ rolloverX: 0, rolloverIf: 3 })), 'por mudarse: en condicional'); }
   assert.notStrictEqual(R.idHash('u1', 'a'), R.idHash('u1', 'b')); assert.ok(/v3/.test(R.EXTRA_METHOD)); }
 console.log('✅ reglas de sorteos v2: OK · constante', c.points, 'pts /', c.tickets.total, 'tickets · pico', w.points, 'pts /', w.tickets.total, 'tickets');
