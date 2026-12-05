@@ -24547,6 +24547,14 @@ async function _sorteoFrozenGet(fk) {
 // informa) o, sin CUIT, el nombre normalizado (`fromKey` de Finpro / `_bankFromKey(fromName)`). No cuentan NUESTROS titulares (#128b):
 // el de `Config['cbu']`, los de las cuentas hgcash / Finpro, `hgcash.accountName` y una lista manual opcional `Config['ourHolders']`
 // (array de nombres); se comparan tolerante (`_nameMatch`: igual o uno contiene al otro, ≥5 letras). Ante la duda NO se excluye.
+// #128d (prueba real): mismo titular aunque cambie la puntuación / los espacios ("CUENTA PROPIA S.A." = "Cuenta Propia SA").
+// Sólo se usa para reconocer titulares NUESTROS (ante la duda, no se excluye a nadie del sorteo).
+function _holderCompactEq(a, b) {
+  const c = (x) => String(x || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const ca = c(a), cb = c(b);
+  if (ca.length < 6 || cb.length < 6) return false;
+  return ca === cb || ca.includes(cb) || cb.includes(ca);
+}
 async function _sorteoOurHolders() {
   const names = []; const cuits = new Set();
   try { const cbu = (await getConfig('cbu', null)) || {}; if (cbu.titular) names.push(cbu.titular); } catch (_) {}
@@ -24558,7 +24566,7 @@ async function _sorteoOurHolders() {
 }
 function _sorteoBankIds(m, ours) {
   const nk = m.fromKey || _bankFromKey(m.fromName);
-  if ([m.fromName, m.fromKey].some((nm) => nm && ours.names.some((o) => _nameMatch(nm, o)))) return []; // titular nuestro: no identifica a nadie
+  if ([m.fromName, m.fromKey].some((nm) => nm && ours.names.some((o) => _nameMatch(nm, o) || _holderCompactEq(nm, o)))) return []; // titular nuestro: no identifica a nadie
   const cuit = String(m.fromCUIT || '').replace(/\D/g, ''); if (cuit.length === 11) return ours.cuits.has(cuit) ? [] : ['c:' + cuit];
   return nk ? ['n:' + nk] : [];
 }
